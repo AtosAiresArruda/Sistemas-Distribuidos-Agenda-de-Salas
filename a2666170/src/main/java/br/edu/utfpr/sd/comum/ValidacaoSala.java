@@ -20,6 +20,10 @@ public final class ValidacaoSala {
     public static final Pattern DATE = Pattern.compile("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$");
     // Regra 9.7: cada recurso com esta regex e diferente de "0"
     public static final Pattern RESOURCE = Pattern.compile("^[A-Za-z0-9 -]{1,30}$");
+    // Reservas (dicionario do protocolo)
+    public static final Pattern RESERVATION_ID = Pattern.compile("^[0-9]{1,10}$");
+    public static final Pattern TOPIC = Pattern.compile("^[A-Za-z0-9 ,.-]{1,60}$");
+    public static final Pattern PARTICIPANTS = Pattern.compile("^[1-9][0-9]{0,3}$");
 
     private ValidacaoSala() {
     }
@@ -67,6 +71,31 @@ public final class ValidacaoSala {
 
     public static String minCapacity(String valor) {
         return confere(CAPACITY, valor, "Capacidade minima invalida: numero de 1 a 9999, sem zeros a esquerda.");
+    }
+
+    public static String reservationId(String valor) {
+        return confere(RESERVATION_ID, valor,
+                "Reserva (reservation_id) invalida: de 1 a 10 digitos, gerado pelo servidor na reserva.");
+    }
+
+    public static String topic(String valor) {
+        return confere(TOPIC, valor,
+                "Topico invalido: de 1 a 60 letras, numeros, espacos, ',', '.' ou '-', sem acentos.");
+    }
+
+    public static String participants(String valor) {
+        return confere(PARTICIPANTS, valor, "Participantes invalido: numero de 1 a 9999, sem zeros a esquerda.");
+    }
+
+    /** start_time de uma reserva: inicio de uma aula da UTFPR (protocolo 8.3). */
+    public static String inicio(String valor) {
+        return Horarios.INICIOS.contains(valor) ? null
+                : "Inicio invalido: escolha o comeco de uma aula da UTFPR (ex.: 13:00).";
+    }
+
+    /** end_time de uma reserva: fim de uma aula da UTFPR (protocolo 8.3). */
+    public static String fim(String valor) {
+        return Horarios.FINS.contains(valor) ? null : "Fim invalido: escolha o termino de uma aula da UTFPR (ex.: 14:40).";
     }
 
     /** A regex aceita "2026-02-30"; a data tambem precisa existir no calendario. */

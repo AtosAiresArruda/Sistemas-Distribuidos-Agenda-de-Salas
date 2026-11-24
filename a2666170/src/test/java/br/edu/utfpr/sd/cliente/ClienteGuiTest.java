@@ -115,14 +115,14 @@ class ClienteGuiTest {
         banco.cadastrar("joao", "joao@email.com", "senha123");
 
         logar("joao@email.com", "senha123");
-        assertEquals(List.of("Login", "Minha conta"), nomesDasAbas());
+        assertEquals(List.of("Login", "Minha conta", "Reservas"), nomesDasAbas());
         assertEquals("Minha conta", abaSelecionada());
         assertJson(ultima("login"), "op", "login", "email", "joao@email.com", "password", "senha123");
         acionar("logout");
         assertNull(campo("token"));
 
         logar("admin@admin.com", "admin");
-        assertEquals(List.of("Login", "Minha conta", "Administracao", "Salas"), nomesDasAbas());
+        assertEquals(List.of("Login", "Minha conta", "Reservas", "Administracao", "Salas"), nomesDasAbas());
         assertEquals("Administracao", abaSelecionada());
     }
 
@@ -282,6 +282,77 @@ class ClienteGuiTest {
     }
 
     /**
+     * Versao final, itens b a f: usuario comum, pela aba Reservas, lista as salas, ve os horarios vagos do dia,
+     * confere o periodo, reserva, le a reserva pelo ID, altera e cancela. Cada JSON enviado e conferido.
+     */
+    @Test
+    void itensBaF_usuarioComumReservaConsultaAtualizaECancela() throws Exception {
+        iniciarServidorReal();
+        banco.cadastrar("joao", "joao@email.com", "senha123");
+        banco.criarSala("Sala B12", 10, "Bloco B", List.of(), List.of("2M1", "2M2", "2M3"));
+        String token = logar("joao@email.com", "senha123");
+        assertEquals(List.of("Login", "Minha conta", "Reservas"), nomesDasAbas());
+        selecionarAba("Reservas");
+
+        acionar("resListRooms");
+        assertJson(ultima("list_rooms"), "op", "list_rooms", "token", token);
+        assertEquals(List.of("Sala B12"), coluna("resTabelaSalas", "name"));
+
+        // b) horarios vagos do dia (read_room com date) e disponibilidade do periodo (check_availability)
+        digitar("resSala", "1");
+        digitar("resData", FUTURA);
+        acionar("resVerAgenda");
+        assertJson(ultima("read_room"), "op", "read_room", "token", token, "room_id", "1", "date", FUTURA);
+        assertEquals(List.of("livre", "livre", "livre"), coluna("resTabelaAgenda", "slot_status"));
+        escolher("resInicio", "07:30");
+        escolher("resFim", "09:10");
+        acionar("checkAvailability");
+        assertJson(ultima("check_availability"), "op", "check_availability", "token", token, "room_id", "1",
+                "date", FUTURA, "start_time", "07:30", "end_time", "09:10");
+        assertTrue(fx(() -> this.<Label>campo("resDisponivel").getText()).startsWith("SIM"));
+
+        // d) reserva: o reservation_id do 201 vira a reserva alvo e a lista "minhas reservas" e recarregada
+        digitar("resTopico", "Reuniao de projeto");
+        digitar("resParticipantes", "6");
+        acionar("createReservation");
+        assertJson(ultima("create_reservation"), "op", "create_reservation", "token", token, "room_id", "1",
+                "date", FUTURA, "start_time", "07:30", "end_time", "09:10", "topic", "Reuniao de projeto",
+                "participants", "6");
+        assertEquals("1", fx(() -> this.<TextField>campo("resReservaId").getText()));
+        assertTrue(fx(() -> this.<Label>campo("retornoReservas").getText())
+                .startsWith("201 - Reserva realizada com sucesso"));
+        assertJson(ultima("list_reservations"), "op", "list_reservations", "token", token, "scope", "mine");
+        assertEquals(List.of("1"), coluna("resTabelaMinhas", "reservation_id"));
+
+        // c) le a reserva pelo ID
+        acionar("readReservation");
+        assertJson(ultima("read_reservation"), "op", "read_reservation", "token", token, "reservation_id", "1");
+        assertEquals("07:30 a 09:10", fx(() -> this.<Label>campo("resLidaHorario").getText()));
+
+        // e) altera so o fim: os outros campos vao como "" e room_id/date nao sao enviados (regra 9.10)
+        escolher("resNovoFim", "10:00");
+        acionar("updateReservation");
+        assertJson(ultima("update_reservation"), "op", "update_reservation", "token", token, "reservation_id", "1",
+                "start_time", "", "end_time", "10:00", "topic", "", "participants", "");
+        assertEquals("200 - Reserva atualizada com sucesso", fx(() -> this.<Label>campo("retornoReservas").getText()));
+        assertEquals(List.of("10:00"), coluna("resTabelaMinhas", "end_time"));
+
+        // f) cancela e libera a sala
+        acionarComConfirmacao("deleteReservation");
+        assertJson(ultima("delete_reservation"), "op", "delete_reservation", "token", token, "reservation_id", "1");
+        assertEquals("200 - Reserva cancelada com sucesso", fx(() -> this.<Label>campo("retornoReservas").getText()));
+        assertTrue(coluna("resTabelaMinhas", "reservation_id").isEmpty());
+        assertEquals(List.of("livre", "livre", "livre"), coluna("resTabelaAgenda", "slot_status"));
+    }
+
+    private void escolher(String lista, String valor) throws Exception {
+        fx(() -> {
+            this.<ComboBox<String>>campo(lista).getSelectionModel().select(valor);
+            return null;
+        });
+    }
+
+    /**
      * Botao "Cadastrar sala" clicado de verdade, com a aba rolada ate o cartao: o aviso de dados invalidos fica
      * visivel (fora da area rolavel) e o "201" nao e trocado pelo retorno da listagem automatica que vem depois.
      */
@@ -385,7 +456,7 @@ class ClienteGuiTest {
         // 401: descarta o token e volta ao login, sem as abas de admin
         acionar("readUser");
         assertNull(campo("token"));
-        assertEquals(List.of("Login", "Minha conta"), nomesDasAbas());
+        assertEquals(List.of("Login", "Minha conta", "Reservas"), nomesDasAbas());
         assertEquals("Login", abaSelecionada());
         falso.fechar();
     }
@@ -403,7 +474,7 @@ class ClienteGuiTest {
         assertTrue(nomesDasAbas().contains("Administracao"));
 
         acionar("readUser");
-        assertEquals(List.of("Login", "Minha conta"), nomesDasAbas());
+        assertEquals(List.of("Login", "Minha conta", "Reservas"), nomesDasAbas());
         falso.fechar();
     }
 

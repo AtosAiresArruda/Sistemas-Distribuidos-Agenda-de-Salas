@@ -50,6 +50,8 @@ Regras de consulta:
 - Data inexistente no calendário → 400 com a message da operação (9.2), inclusive no `list_reservations`; consultas aceitam data passada (9.4).
 - Token ausente → **400** com a message de formato da operação; "Token em formato invalido" em `logout`, `read_user`, `admin_list_users` e `delete_user` (regras 2.10 e 4.2; antes respondíamos 401).
 
+- **Reservas (versão final, 2026-11-24).** No `update_reservation`, "fora do funcionamento" e "período ocupado" só são reavaliados quando `start_time` ou `end_time` vêm preenchidos (mudar só `topic`/`participants` mantém o horário, como a regra 9.5 faz com a sala inactive). `list_reservations` devolve reservas ativas e encerradas. O console (`Cliente.java`) continua só com o CRUD de usuário + JSON manual; a versão final usa a GUI.
+
 ### Pontos que o protocolo não define (decididos com o usuário)
 - **A revisar:** nome de sala "único" com comparação exata ("Sala A" ≠ "sala a"), como está descrito no protocolo.
 
@@ -88,7 +90,7 @@ Condições obrigatórias da avaliação:
 ## Entrega-Parcial-02
 Dividida em duas partes:
 - **EP-2.1 — Administradores.** Status: implementada e commitada (`1a89147`, 2026-11-04). Login, `admin_list_users` e `admin_read_user` conferidos na interface; falta conferir update, delete e os erros.
-- **EP-2.2 — Salas.** Status: implementada (2026-11-04, commit `8f1fa30`); atualizada para o protocolo 2.8.0 em 2026-11-05 (`slots` no código da UTFPR, horários da tabela de aulas e agenda do `read_room`, commit `7f35b10`) e para o **2.9.1 em 2026-11-11** (token ausente 400, maiúsculas 400 sem conversão, email ≤ 100, `resources` `[]`/`["0"]` e "Nenhum dado para atualizar" no `update_room`, 409 de capacidade, respostas sem limite de tamanho no cliente, commit `87d8eb0`). Demonstração visual das duas interfaces: `DemoEp2` (pasta de testes). Inclui as tabelas `salas`, `sala_slots` e `reservas` e o `list_reservations` (só leitura); `create_reservation`, `check_availability` e as demais operações de reserva ficam para a entrega seguinte (hoje respondem "Operacao desconhecida"), e a validação pela tabela de aulas já está pronta em `comum/Horarios`. No cliente, a aba Salas só aparece para admin (no servidor, `list_rooms` e `read_room` valem para qualquer usuário logado).
+- **EP-2.2 — Salas.** Status: implementada (2026-11-04, commit `8f1fa30`); atualizada para o protocolo 2.8.0 em 2026-11-05 (`slots` no código da UTFPR, horários da tabela de aulas e agenda do `read_room`, commit `7f35b10`) e para o **2.9.1 em 2026-11-11** (token ausente 400, maiúsculas 400 sem conversão, email ≤ 100, `resources` `[]`/`["0"]` e "Nenhum dado para atualizar" no `update_room`, 409 de capacidade, respostas sem limite de tamanho no cliente, commit `87d8eb0`). Demonstração visual das duas interfaces: `DemoEp2` (pasta de testes). Inclui as tabelas `salas`, `sala_slots` e `reservas` e o `list_reservations` (só leitura); as demais operações de reserva foram implementadas na versão final (seção abaixo). No cliente, a aba Salas só aparece para admin (no servidor, `list_rooms` e `read_room` valem para qualquer usuário logado).
 
 Itens avaliados:
 
@@ -104,6 +106,22 @@ Itens avaliados:
 | g) | ADM remove sala (D) | o) | idem | 2.2 | `delete_room` |
 
 Status "livre ou indisponível" = `room_status` `active` / `inactive`.
+
+## Versão final (reservas)
+**Status: implementada e commitada na `dev` em 2026-11-24 (protocolo 2.9.2), commit "Implementa as reservas da versao final".** Plano, mapeamento item → mensagens e revisão em `PLANO_VERSAO_FINAL.md`.
+
+| Item | Cliente | Item | Servidor | Mensagens |
+|---|---|---|---|---|
+| a) | Interface gráfica (aba **Reservas**) | g) | Interface gráfica | — |
+| b) | UC verifica disponibilidade: sala, dia, horários vagos | j) | idem | `read_room` + `date`, `check_availability`, `list_rooms` com trio |
+| c) | UC recupera suas reservas (por ID) | k) | idem | `list_reservations` (`mine`), `read_reservation` |
+| d) | UC faz reserva | l) | idem | `create_reservation` |
+| e) | UC atualiza reserva ou libera a sala | m) | idem | `update_reservation`, `delete_reservation` |
+| f) | UC cancela reserva ativa | — | — | `delete_reservation` |
+| — | — | h) | Lista de usuários logados sempre atualizada | painel "Usuarios logados" (`ServidorApp`) |
+| — | — | i) | Evita reserva duplicada simultânea | lock por sala (`LocksSalas`, regras 5.1/5.5) |
+
+Testes: `ReservasTest` (servidor, 11), `ClienteGuiTest.itensBaF_...` (cliente), `ServidorGuiTest` (item h).
 
 ## GitHub
 1. Para tarefas envolvendo git, utilize apenas ações bash. 

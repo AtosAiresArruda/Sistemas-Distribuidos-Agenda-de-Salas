@@ -14,16 +14,35 @@ public class ListasTokens {
 
     private final Set<String> usuarios = ConcurrentHashMap.newKeySet();
     private final Set<String> admins = ConcurrentHashMap.newKeySet();
+    // Avisado a cada mudanca nas listas (painel "Usuarios logados" da interface do servidor)
+    private volatile Runnable ouvinte = () -> {
+    };
+
+    public void setOuvinte(Runnable ouvinte) {
+        this.ouvinte = ouvinte == null ? () -> {
+        } : ouvinte;
+    }
 
     /** Coloca o token na lista do perfil ("admin" ou "user"). */
     public void adicionar(String token, String role) {
-        remover(token);
+        usuarios.remove(token);
+        admins.remove(token);
         ("admin".equals(role) ? admins : usuarios).add(token);
+        ouvinte.run();
     }
 
     public void remover(String token) {
-        usuarios.remove(token);
-        admins.remove(token);
+        boolean mudou = usuarios.remove(token) | admins.remove(token);
+        if (mudou) {
+            ouvinte.run();
+        }
+    }
+
+    /** Todos os tokens ativos, das duas listas. */
+    public List<String> todos() {
+        List<String> todos = new java.util.ArrayList<>(usuarios);
+        todos.addAll(admins);
+        return todos;
     }
 
     /** Promocao ou rebaixamento: o token passa para a lista do novo perfil, se estiver ativo. */

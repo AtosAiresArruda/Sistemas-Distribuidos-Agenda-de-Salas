@@ -3,6 +3,7 @@ package br.edu.utfpr.sd.servidor;
 import br.edu.utfpr.sd.comum.ConexaoJson;
 import br.edu.utfpr.sd.comum.Horarios;
 import br.edu.utfpr.sd.comum.Json;
+import br.edu.utfpr.sd.servidor.BancoDados.ReservaCompleta;
 import br.edu.utfpr.sd.servidor.BancoDados.ReservaDoDia;
 import br.edu.utfpr.sd.servidor.BancoDados.Sala;
 import br.edu.utfpr.sd.servidor.BancoDados.Usuario;
@@ -14,6 +15,8 @@ import java.io.IOException;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -47,6 +50,9 @@ public class TratadorCliente extends Thread {
     private static final Pattern RESOURCE = Pattern.compile("^[A-Za-z0-9 -]{1,30}$");
     private static final String APAGAR_RECURSOS = "0";
     // start_time e end_time: inicio e fim de aula da tabela da UTFPR (Horarios.INICIOS e Horarios.FINS)
+    private static final Pattern RESERVATION_ID = Pattern.compile("^[0-9]{1,10}$");
+    private static final Pattern TOPIC = Pattern.compile("^[A-Za-z0-9 ,.-]{1,60}$");
+    private static final Pattern PARTICIPANTS = Pattern.compile("^[1-9][0-9]{0,3}$");
 
     // Dicionario: valores fixos (case-sensitive)
     private static final Set<String> ROLES = Set.of("user", "admin");
@@ -59,6 +65,14 @@ public class TratadorCliente extends Thread {
     private static final String CAPACIDADE_ABAIXO = "Capacidade menor que participantes de reservas ativas";
     private static final String NADA_PARA_ATUALIZAR = "Nenhum dado para atualizar";
     private static final String TOKEN_FORMATO = "Token em formato invalido";
+    private static final String DADOS = "Dados em formato invalido";
+    private static final String DADOS_RESERVA = "Dados da reserva em formato invalido";
+    private static final String RESERVA_NAO_ENCONTRADA = "Reserva nao encontrada";
+    private static final String PERMISSAO = "Permissao insuficiente";
+    private static final String SALA_INDISPONIVEL = "Sala indisponivel para reserva";
+    private static final String FORA_FUNCIONAMENTO = "Horario fora do funcionamento da sala";
+    private static final String PERIODO_OCUPADO = "Sala ja reservada no periodo solicitado";
+    private static final String RESERVA_ENCERRADA = "Reserva ja encerrada";
 
     private static final String TOKEN_INVALIDO = "Token invalido ou expirado";
     private static final String USUARIO_NAO_ENCONTRADO = "Usuario nao encontrado";
@@ -196,6 +210,11 @@ public class TratadorCliente extends Thread {
                 case "update_room" -> updateRoom(requisicao);
                 case "delete_room" -> deleteRoom(requisicao);
                 case "list_reservations" -> listReservations(requisicao);
+                case "check_availability" -> checkAvailability(requisicao);
+                case "create_reservation" -> createReservation(requisicao);
+                case "read_reservation" -> readReservation(requisicao);
+                case "update_reservation" -> updateReservation(requisicao);
+                case "delete_reservation" -> deleteReservation(requisicao);
                 default -> Json.resposta("error", "400", "Operacao desconhecida");
             };
         } catch (Falha f) {
@@ -568,8 +587,10 @@ public class TratadorCliente extends Thread {
         BancoDados.AlteracaoSala alteracao = new BancoDados.AlteracaoSala(vazioComoNulo(name),
                 capacity.isEmpty() ? null : Integer.parseInt(capacity), vazioComoNulo(location), resources,
                 vazioComoNulo(roomStatus), slots.isEmpty() ? null : slots);
-        // Ordem da secao 4: 404 -> 409 nome ja cadastrado -> 409 capacidade abaixo de reserva ativa
-        switch (banco.atualizarSala(Long.parseLong(roomId), alteracao)) {
+        // Ordem da secao 4: 404 -> 409 nome ja cadastrado -> 409 capacidade abaixo de reserva ativa.
+        // Regra 5.5: mesmo lock da sala das reservas, para nenhuma reserva nova entrar durante a checagem
+        long id = Long.parseLong(roomId);
+        switch (LocksSalas.comLock(id, () -> banco.atualizarSala(id, alteracao))) {
             case NAO_ENCONTRADO -> throw new Falha("404", SALA_NAO_ENCONTRADA);
             case NOME_EM_USO -> throw new Falha("409", "Sala ja cadastrada");
             // Regra 9.6 (v2.9): capacity menor que os participants de uma reserva ativa
@@ -589,7 +610,9 @@ public class TratadorCliente extends Thread {
         }
 
         sessaoAdmin(token);
-        switch (banco.removerSala(Long.parseLong(roomId))) {
+        // Regra 5.5: mesmo lock da sala das reservas
+        long id = Long.parseLong(roomId);
+        switch (LocksSalas.comLock(id, () -> banco.removerSala(id))) {
             case NAO_ENCONTRADO -> throw new Falha("404", SALA_NAO_ENCONTRADA);
             case RESERVAS_ATIVAS -> throw new Falha("409", RESERVAS_ATIVAS);
             default -> {
@@ -638,6 +661,249 @@ public class TratadorCliente extends Thread {
         resposta.addProperty("count", String.valueOf(lista.size()));
         resposta.add("reservations", lista);
         return resposta;
+    }
+
+    /**
+     * check_availability (informativo, regra 5.2): diz se a sala esta livre no periodo, sem reservar nada.
+     * Sala inactive, aula fora do funcionamento (regra 8.4) ou periodo ocupado (5.4) respondem "available" "false".
+     * Datas passadas sao aceitas (9.4); fim <= inicio e 400 (9.11).
+     */
+    private JsonObject checkAvailability(JsonObject req) throws Exception {
+        String token = token(req, DADOS);
+        String roomId = texto(req, "room_id", DADOS);
+        String date = texto(req, "date", DADOS);
+        String startTime = texto(req, "start_time", DADOS);
+        String endTime = texto(req, "end_time", DADOS);
+        if (!confere(ROOM_ID, roomId)) {
+            throw new Falha("400", DADOS);
+        }
+        LocalDate data = data(date, DADOS);
+        // Protocolo 8.3 e 9.11: inicio e fim de aula da UTFPR, com o fim depois do inicio
+        if (!Horarios.periodoValido(startTime, endTime)) {
+            throw new Falha("400", DADOS);
+        }
+
+        sessao(token);
+        Sala sala = banco.buscarSala(Long.parseLong(roomId));
+        if (sala == null) {
+            throw new Falha("404", SALA_NAO_ENCONTRADA);
+        }
+        JsonObject resposta = Json.resposta("check_availability_response", "200", "Consulta realizada com sucesso");
+        resposta.addProperty("room_id", roomId);
+        resposta.addProperty("date", date);
+        resposta.addProperty("start_time", startTime);
+        resposta.addProperty("end_time", endTime);
+        resposta.addProperty("available", String.valueOf(banco.disponivel(sala, data, startTime, endTime)));
+        return resposta;
+    }
+
+    /**
+     * create_reservation. Ordem da secao 4: formato (inclui data existente, fim <= inicio e inicio no passado,
+     * regras 8.3, 9.2, 9.3) -> 401 -> 404 sala -> 400 participants > capacity -> 409 sala inactive -> 409 fora do
+     * funcionamento -> 409 periodo ocupado -> grava. Do 404 em diante tudo acontece com o lock da sala (regra 5.1):
+     * com pedidos simultaneos, o primeiro recebe 201 e o segundo ja ve a reserva gravada e recebe 409 (5.3).
+     */
+    private JsonObject createReservation(JsonObject req) throws Exception {
+        String token = token(req, DADOS_RESERVA);
+        String roomId = texto(req, "room_id", DADOS_RESERVA);
+        String date = texto(req, "date", DADOS_RESERVA);
+        String startTime = texto(req, "start_time", DADOS_RESERVA);
+        String endTime = texto(req, "end_time", DADOS_RESERVA);
+        String topic = texto(req, "topic", DADOS_RESERVA);
+        String participants = texto(req, "participants", DADOS_RESERVA);
+        if (!confere(ROOM_ID, roomId) || !confere(TOPIC, topic) || !confere(PARTICIPANTS, participants)) {
+            throw new Falha("400", DADOS_RESERVA);
+        }
+        LocalDate data = data(date, DADOS_RESERVA);
+        if (!Horarios.periodoValido(startTime, endTime)) {
+            throw new Falha("400", DADOS_RESERVA);
+        }
+        // Regra 9.3: passado e date + start_time; hoje e aceito, mas so numa aula que ainda nao comecou
+        if (jaComecou(data, startTime)) {
+            throw new Falha("400", DADOS_RESERVA);
+        }
+
+        Usuario usuario = sessao(token);
+        long salaId = Long.parseLong(roomId);
+        int pessoas = Integer.parseInt(participants);
+        long reservationId = LocksSalas.comLock(salaId, () -> {
+            Sala sala = banco.buscarSala(salaId);
+            if (sala == null) {
+                throw new Falha("404", SALA_NAO_ENCONTRADA);
+            }
+            if (pessoas > sala.capacity()) {
+                throw new Falha("400", DADOS_RESERVA);
+            }
+            verificarHorarioDaSala(sala, data, startTime, endTime, null);
+            return banco.criarReserva(salaId, usuario.id(), date, startTime, endTime, topic, pessoas);
+        });
+        System.out.println("Reserva " + reservationId + " criada: sala " + roomId + ", " + date + " " + startTime + "-"
+                + endTime + ", por " + usuario.user() + ".");
+        JsonObject resposta = Json.resposta("create_reservation_response", "201", "Reserva realizada com sucesso");
+        resposta.addProperty("reservation_id", String.valueOf(reservationId));
+        return resposta;
+    }
+
+    /** read_reservation: o dono ou um admin (whitelist) le a reserva; 404 antes do 403 (secao 4). */
+    private JsonObject readReservation(JsonObject req) throws Exception {
+        String token = token(req, DADOS);
+        String reservationId = texto(req, "reservation_id", DADOS);
+        if (!confere(RESERVATION_ID, reservationId)) {
+            throw new Falha("400", DADOS);
+        }
+
+        Usuario usuario = sessao(token);
+        ReservaCompleta reserva = banco.buscarReserva(Long.parseLong(reservationId));
+        if (reserva == null) {
+            throw new Falha("404", RESERVA_NAO_ENCONTRADA);
+        }
+        if (reserva.usuarioId() != usuario.id() && !banco.tokenEhAdmin(token)) {
+            throw new Falha("403", PERMISSAO);
+        }
+        JsonObject resposta = Json.resposta("read_reservation_response", "200", "Consulta realizada com sucesso");
+        resposta.addProperty("reservation_id", String.valueOf(reserva.id()));
+        resposta.addProperty("room_id", String.valueOf(reserva.roomId()));
+        resposta.addProperty("name", reserva.roomName());
+        resposta.addProperty("user", reserva.user());
+        resposta.addProperty("date", reserva.date());
+        resposta.addProperty("start_time", reserva.startTime());
+        resposta.addProperty("end_time", reserva.endTime());
+        resposta.addProperty("topic", reserva.topic());
+        resposta.addProperty("participants", String.valueOf(reserva.participants()));
+        resposta.addProperty("created_at", reserva.createdAt());
+        return resposta;
+    }
+
+    /**
+     * update_reservation. Ordem da secao 4: 400 de formato (room_id ou date presentes -> 400, regra 9.10; campos
+     * com "" = manter; fim <= inicio quando os dois vem; por ultimo "Nenhum dado para atualizar", 2.13) -> 401 ->
+     * 404 -> 403 (so o dono, inclusive para o admin, 9.9) -> 409 "Reserva ja encerrada" -> 400 do registro
+     * (participants > capacity; horario resultante com fim <= inicio; start_time novo no passado, 9.3) -> 409 sala
+     * inactive (so ao mudar o horario, 9.5) -> 409 fora do funcionamento -> 409 periodo ocupado -> grava.
+     * Do 404 em diante, com o lock da sala da reserva (estender o horario passa pelo mesmo lock da criacao).
+     */
+    private JsonObject updateReservation(JsonObject req) throws Exception {
+        // Regra 9.10: sala e dia nao mudam; a simples presenca da chave e rejeitada (como email no update_user)
+        if (req.has("room_id") || req.has("date")) {
+            throw new Falha("400", DADOS_RESERVA);
+        }
+        String token = token(req, DADOS_RESERVA);
+        String reservationId = texto(req, "reservation_id", DADOS_RESERVA);
+        String startTime = texto(req, "start_time", DADOS_RESERVA);
+        String endTime = texto(req, "end_time", DADOS_RESERVA);
+        String topic = texto(req, "topic", DADOS_RESERVA);
+        String participants = texto(req, "participants", DADOS_RESERVA);
+        // String vazia significa "nao alterar" (2.11); preenchido, segue o dicionario
+        if (!confere(RESERVATION_ID, reservationId)
+                || (!startTime.isEmpty() && !Horarios.INICIOS.contains(startTime))
+                || (!endTime.isEmpty() && !Horarios.FINS.contains(endTime))
+                || (!topic.isEmpty() && !confere(TOPIC, topic))
+                || (!participants.isEmpty() && !confere(PARTICIPANTS, participants))) {
+            throw new Falha("400", DADOS_RESERVA);
+        }
+        // Regra 9.11 / secao 4 passo 2: com os dois horarios na requisicao, o fim precisa vir depois do inicio
+        if (!startTime.isEmpty() && !endTime.isEmpty() && !Horarios.periodoValido(startTime, endTime)) {
+            throw new Falha("400", DADOS_RESERVA);
+        }
+        // Regra 2.13: os quatro campos vazios nao alteram nada; ultimo passo do 400 de formato
+        if (startTime.isEmpty() && endTime.isEmpty() && topic.isEmpty() && participants.isEmpty()) {
+            throw new Falha("400", NADA_PARA_ATUALIZAR);
+        }
+
+        Usuario usuario = sessao(token);
+        long id = Long.parseLong(reservationId);
+        ReservaCompleta antes = banco.buscarReserva(id);
+        if (antes == null) {
+            throw new Falha("404", RESERVA_NAO_ENCONTRADA);
+        }
+        LocksSalas.comLock(antes.roomId(), () -> {
+            // Relida com o lock: outra thread pode ter cancelado ou alterado a reserva antes de pegarmos o lock
+            ReservaCompleta reserva = banco.buscarReserva(id);
+            if (reserva == null) {
+                throw new Falha("404", RESERVA_NAO_ENCONTRADA);
+            }
+            if (reserva.usuarioId() != usuario.id()) {
+                throw new Falha("403", PERMISSAO);
+            }
+            if (!BancoDados.reservaAtiva(reserva.date(), reserva.endTime())) {
+                throw new Falha("409", RESERVA_ENCERRADA);
+            }
+            Sala sala = banco.buscarSala(reserva.roomId());
+            String novoInicio = startTime.isEmpty() ? reserva.startTime() : startTime;
+            String novoFim = endTime.isEmpty() ? reserva.endTime() : endTime;
+            int pessoas = participants.isEmpty() ? reserva.participants() : Integer.parseInt(participants);
+            LocalDate data = LocalDate.parse(reserva.date());
+            if (pessoas > sala.capacity()
+                    || !Horarios.periodoValido(novoInicio, novoFim)
+                    || (!startTime.isEmpty() && jaComecou(data, startTime))) {
+                throw new Falha("400", DADOS_RESERVA);
+            }
+            // Mudar so topic ou participants nao reavalia o horario (regra 9.5)
+            if (!startTime.isEmpty() || !endTime.isEmpty()) {
+                verificarHorarioDaSala(sala, data, novoInicio, novoFim, reserva.id());
+            }
+            banco.atualizarReserva(id, novoInicio, novoFim, topic.isEmpty() ? reserva.topic() : topic, pessoas);
+            return null;
+        });
+        return Json.resposta("update_reservation_response", "200", "Reserva atualizada com sucesso");
+    }
+
+    /**
+     * delete_reservation: cancela a reserva e libera a sala na hora. O dono cancela as proprias; o admin (whitelist)
+     * cancela qualquer uma (3.14). Ordem: 400 -> 401 -> 404 -> 403 -> 409 "Reserva ja encerrada".
+     */
+    private JsonObject deleteReservation(JsonObject req) throws Exception {
+        String token = token(req, DADOS);
+        String reservationId = texto(req, "reservation_id", DADOS);
+        if (!confere(RESERVATION_ID, reservationId)) {
+            throw new Falha("400", DADOS);
+        }
+
+        Usuario usuario = sessao(token);
+        long id = Long.parseLong(reservationId);
+        ReservaCompleta antes = banco.buscarReserva(id);
+        if (antes == null) {
+            throw new Falha("404", RESERVA_NAO_ENCONTRADA);
+        }
+        boolean admin = banco.tokenEhAdmin(token);
+        LocksSalas.comLock(antes.roomId(), () -> {
+            ReservaCompleta reserva = banco.buscarReserva(id);
+            if (reserva == null) {
+                throw new Falha("404", RESERVA_NAO_ENCONTRADA);
+            }
+            if (reserva.usuarioId() != usuario.id() && !admin) {
+                throw new Falha("403", PERMISSAO);
+            }
+            if (!BancoDados.reservaAtiva(reserva.date(), reserva.endTime())) {
+                throw new Falha("409", RESERVA_ENCERRADA);
+            }
+            banco.apagarReserva(id);
+            return null;
+        });
+        return Json.resposta("delete_reservation_response", "200", "Reserva cancelada com sucesso");
+    }
+
+    /**
+     * 409 da reserva, na ordem da secao 4 (regra 8.4): sala inactive -> alguma aula do periodo fora dos slots da
+     * sala nesse dia da semana (domingo nunca) -> conflito com outra reserva (5.4). ignorarId: a propria reserva.
+     * Chamado com o lock da sala.
+     */
+    private void verificarHorarioDaSala(Sala sala, LocalDate data, String inicio, String fim, Long ignorarId)
+            throws Exception {
+        if (!"active".equals(sala.roomStatus())) {
+            throw new Falha("409", SALA_INDISPONIVEL);
+        }
+        if (!Horarios.dentroDoFuncionamento(sala.slots(), data, inicio, fim)) {
+            throw new Falha("409", FORA_FUNCIONAMENTO);
+        }
+        if (banco.conflito(sala.id(), data.toString(), inicio, fim, ignorarId)) {
+            throw new Falha("409", PERIODO_OCUPADO);
+        }
+    }
+
+    /** Regra 9.3: a aula que comeca em date + inicio ja comecou (hora do servidor, America/Sao_Paulo). */
+    private static boolean jaComecou(LocalDate data, String inicio) {
+        return !LocalDateTime.of(data, LocalTime.parse(inicio)).isAfter(BancoDados.agoraServidor());
     }
 
     /** Campos da sala na ordem do protocolo; available so entra quando informado (list_rooms com o trio). */

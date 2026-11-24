@@ -26,16 +26,25 @@ Os dois lados exibem no console **todas as mensagens JSON enviadas e recebidas**
 [Cliente] recebeu de 127.0.0.1:23456: {"op":"login_response","status":"200","message":"Login realizado com sucesso","token":"...","role":"user"}
 ```
 
-### Operações implementadas (Entrega Parcial 01)
+### Operações implementadas (versão final, protocolo 2.9.2)
 
-| Operação | Mensagem | Precisa de login |
+| Operação | Mensagem | Acesso |
 |---|---|---|
-| Cadastrar usuário | `register` | não |
-| Login | `login` | não |
-| Ler o próprio cadastro | `read_user` | sim |
-| Atualizar o próprio cadastro | `update_user` | sim |
-| Apagar o próprio cadastro | `delete_user` | sim |
-| Logout | `logout` | sim |
+| Cadastrar usuário | `register` | público |
+| Login / logout | `login` / `logout` | público / logado |
+| Ler, atualizar e apagar o próprio cadastro | `read_user`, `update_user`, `delete_user` | logado |
+| Listar, ler, atualizar e apagar usuários | `admin_list_users`, `admin_read_user`, `admin_update_user`, `admin_delete_user` | admin |
+| Cadastrar, atualizar e remover sala | `create_room`, `update_room`, `delete_room` | admin |
+| Listar e ler salas (com agenda do dia) | `list_rooms`, `read_room` | logado |
+| Verificar disponibilidade | `check_availability` | logado |
+| Reservar | `create_reservation` | logado |
+| Listar reservas (minhas ou todas) | `list_reservations` | logado (`scope: "all"` só admin) |
+| Ler reserva por ID | `read_reservation` | dono ou admin |
+| Alterar reserva | `update_reservation` | dono |
+| Cancelar reserva / liberar a sala | `delete_reservation` | dono ou admin |
+
+Reservas simultâneas da mesma sala não duplicam: verificar o horário e gravar a reserva acontecem com um lock por sala
+(`LocksSalas`). Com dois pedidos ao mesmo tempo, um recebe 201 e o outro 409.
 
 ### Estrutura
 
@@ -85,11 +94,18 @@ mvn -q exec:java@cliente-gui
 - a conversa da thread selecionada na tabela;
 - embaixo, a comunicação acumulada de todas as threads.
 
+- abaixo da tabela de threads, a lista de **usuários logados** (user, email, perfil, último uso do token), atualizada
+  sozinha a cada login, logout, queda de conexão, remoção ou mudança de perfil, e a cada 5 s para as sessões que expiram.
+
 O botão *Desconectar cliente* fecha a conexão da thread selecionada, e *Remover encerradas* limpa as threads que já terminaram.
 
 **Cliente**: informe IP e porta e clique em *Conectar* (as operações também conectam sozinhas).
 - Aba **Login**: login com email e senha, e cadastro de novo usuário (`register`).
 - Aba **Minha conta**, liberada após o login: `read_user`, `update_user` (campo em branco = não alterar), `delete_user` (pede a senha) e `logout`.
+- Aba **Reservas**, para qualquer usuário logado: lista as salas, mostra os horários vagos da sala no dia (`read_room`
+  com data) e se um período está livre (`check_availability`), reserva (`create_reservation`), lista as próprias
+  reservas e lê uma pelo ID, altera (horário, tópico, participantes; em branco = não alterar) e cancela / libera a sala.
+- Abas **Administracao** e **Salas**, só para admin: CRUD de usuários e de salas, e as reservas de todos.
 - À direita fica a área com todos os JSONs enviados e recebidos. O campo *Enviar JSON manual* manda uma linha exatamente como foi digitada.
 
 Ao receber `401`, ou após logout e exclusão, o cliente descarta o token e volta para a aba Login.

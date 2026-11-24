@@ -63,6 +63,19 @@ public class BancoDados {
                           String endTime, String topic, int participants) {
     }
 
+    /**
+     * Reserva com todos os dados (read_reservation, update_reservation e delete_reservation): "roomName" e o nome
+     * da sala, "usuarioId" e "user" identificam o dono e "createdAt" e a data e hora local da criacao.
+     */
+    public record ReservaCompleta(long id, long roomId, String roomName, long usuarioId, String user, String date,
+                                  String startTime, String endTime, String topic, int participants,
+                                  String createdAt) {
+    }
+
+    /** Usuario com sessao ativa, como exibido no painel "Usuarios logados" do servidor. */
+    public record Logado(String user, String email, String role, String token, String ultimoUso) {
+    }
+
     /** Reserva de uma sala num dia, para montar a agenda do read_room; "usuarioId" identifica o dono. */
     public record ReservaDoDia(long id, long usuarioId, String user, String startTime, String endTime) {
     }
@@ -126,7 +139,8 @@ public class BancoDados {
                         slot    TEXT NOT NULL,
                         PRIMARY KEY (sala_id, slot)
                     )""");
-            // Ainda nao ha create_reservation; a tabela ja existe para list_reservations, delete_room e update_room
+            // reservation_id = id; AUTOINCREMENT garante que um id removido nunca volta (reservation_id e imutavel).
+            // created_at e gravado pelo servidor no create_reservation (hora local, America/Sao_Paulo)
             st.execute("""
                     CREATE TABLE IF NOT EXISTS reservas (
                         id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -136,10 +150,33 @@ public class BancoDados {
                         start_time   TEXT NOT NULL,
                         end_time     TEXT NOT NULL,
                         topic        TEXT NOT NULL,
-                        participants INTEGER NOT NULL
+                        participants INTEGER NOT NULL,
+                        created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))
                     )""");
         }
         migrarHorariosAntigos();
+        migrarCreatedAtReservas();
+    }
+
+    /**
+     * Bancos da EP-2 criaram a tabela reservas sem created_at (exigido no read_reservation). A coluna e
+     * acrescentada e as reservas antigas recebem a data e hora da migracao.
+     */
+    private void migrarCreatedAtReservas() throws SQLException {
+        try (Statement st = conexao.createStatement()) {
+            ResultSet rs = st.executeQuery("PRAGMA table_info(reservas)");
+            while (rs.next()) {
+                if ("created_at".equals(rs.getString("name"))) {
+                    return;
+                }
+            }
+            st.execute("ALTER TABLE reservas ADD COLUMN created_at TEXT");
+            try (PreparedStatement ps = conexao.prepareStatement("UPDATE reservas SET created_at = ?")) {
+                ps.setString(1, LocalDateTime.now(FUSO).format(FORMATO_DATA_HORA));
+                ps.executeUpdate();
+            }
+            System.out.println("Tabela reservas atualizada com a coluna created_at.");
+        }
     }
 
     /**
@@ -407,6 +444,42 @@ public class BancoDados {
     }
 
     /**
+     * Chamado sempre que uma das listas de tokens muda (login, logout, queda de conexao, expiracao, remocao,
+     * promocao ou rebaixamento). A interface do servidor usa para manter a lista de usuarios logados atualizada.
+     */
+    public void setOuvinteSessoes(Runnable ouvinte) {
+        listas.setOuvinte(ouvinte);
+    }
+
+    /**
+     * Usuarios com sessao ativa (as duas listas de tokens), em ordem de user, com o perfil e o ultimo uso do token.
+     * Tokens vencidos saem das listas aqui (protocolo 3.3).
+     */
+    public synchronized List<Logado> usuariosLogados() throws SQLException {
+        List<Logado> logados = new ArrayList<>();
+        for (String token : listas.todos()) {
+            Long usuarioId = usuarioDeTokenAtivo(token);
+            Usuario usuario = usuarioId == null ? null : buscarUsuario(usuarioId);
+            if (usuario == null) {
+                continue;
+            }
+            String ultimoUso = "-";
+            try (PreparedStatement ps = conexao.prepareStatement("SELECT ultimo_uso FROM tokens WHERE token = ?")) {
+                ps.setString(1, token);
+                ResultSet rs = ps.executeQuery();
+                if (rs.next()) {
+                    ultimoUso = java.time.Instant.ofEpochMilli(rs.getLong(1)).atZone(FUSO).toLocalTime()
+                            .format(DateTimeFormatter.ofPattern("HH:mm:ss"));
+                }
+            }
+            logados.add(new Logado(usuario.user(), usuario.email(), listas.ehAdmin(token) ? "admin" : "user", token,
+                    ultimoUso));
+        }
+        logados.sort(java.util.Comparator.comparing(Logado::user));
+        return logados;
+    }
+
+    /**
      * create_room: cadastra a sala com room_status "active".
      * Retorna o room_id gerado, ou null se ja existir uma sala com o mesmo nome (comparacao exata).
      */
@@ -475,15 +548,101 @@ public class BancoDados {
                 || !Horarios.dentroDoFuncionamento(sala.slots(), data, startTime, endTime)) {
             return false;
         }
-        String date = data.toString();
-        try (PreparedStatement ps = conexao.prepareStatement(
-                "SELECT 1 FROM reservas WHERE sala_id = ? AND date = ? AND start_time < ? AND end_time > ?")) {
-            ps.setLong(1, sala.id());
+        return !conflito(sala.id(), data.toString(), startTime, endTime, null);
+    }
+
+    /**
+     * Ha outra reserva da sala na data que se sobrepoe ao periodo (regra 5.4: novo_inicio < fim_existente e
+     * novo_fim > inicio_existente; encostar nao e conflito). ignorarId: a propria reserva, no update_reservation.
+     * HH:MM com dois digitos permite comparar os horarios como texto.
+     */
+    public synchronized boolean conflito(long salaId, String date, String startTime, String endTime, Long ignorarId)
+            throws SQLException {
+        try (PreparedStatement ps = conexao.prepareStatement("""
+                SELECT 1 FROM reservas WHERE sala_id = ? AND date = ? AND start_time < ? AND end_time > ?
+                AND (? IS NULL OR id <> ?)""")) {
+            ps.setLong(1, salaId);
             ps.setString(2, date);
             ps.setString(3, endTime);
             ps.setString(4, startTime);
-            return !ps.executeQuery().next();
+            ps.setObject(5, ignorarId);
+            ps.setObject(6, ignorarId);
+            return ps.executeQuery().next();
         }
+    }
+
+    /**
+     * create_reservation: grava a reserva com created_at na hora local do servidor e devolve o reservation_id.
+     * As checagens (sala, capacidade, funcionamento, conflito) sao feitas antes, sob o lock da sala (LocksSalas).
+     */
+    public synchronized long criarReserva(long salaId, long usuarioId, String date, String startTime, String endTime,
+                                          String topic, int participants) throws SQLException {
+        try (PreparedStatement ps = conexao.prepareStatement("""
+                INSERT INTO reservas (sala_id, usuario_id, date, start_time, end_time, topic, participants, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", Statement.RETURN_GENERATED_KEYS)) {
+            ps.setLong(1, salaId);
+            ps.setLong(2, usuarioId);
+            ps.setString(3, date);
+            ps.setString(4, startTime);
+            ps.setString(5, endTime);
+            ps.setString(6, topic);
+            ps.setInt(7, participants);
+            ps.setString(8, LocalDateTime.now(FUSO).format(FORMATO_DATA_HORA));
+            ps.executeUpdate();
+            ResultSet chave = ps.getGeneratedKeys();
+            chave.next();
+            return chave.getLong(1);
+        }
+    }
+
+    /** Reserva com o reservation_id informado, com o nome da sala e o user do dono; null se nao existir. */
+    public synchronized ReservaCompleta buscarReserva(long id) throws SQLException {
+        try (PreparedStatement ps = conexao.prepareStatement("""
+                SELECT r.id, r.sala_id, s.name, r.usuario_id, u.user, r.date, r.start_time, r.end_time, r.topic,
+                       r.participants, r.created_at
+                FROM reservas r JOIN salas s ON s.id = r.sala_id JOIN usuarios u ON u.id = r.usuario_id
+                WHERE r.id = ?""")) {
+            ps.setLong(1, id);
+            ResultSet rs = ps.executeQuery();
+            if (!rs.next()) {
+                return null;
+            }
+            return new ReservaCompleta(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getLong(4), rs.getString(5),
+                    rs.getString(6), rs.getString(7), rs.getString(8), rs.getString(9), rs.getInt(10),
+                    rs.getString(11));
+        }
+    }
+
+    /** update_reservation: grava os valores finais (novos ou atuais) de horario, assunto e participantes. */
+    public synchronized void atualizarReserva(long id, String startTime, String endTime, String topic,
+                                              int participants) throws SQLException {
+        try (PreparedStatement ps = conexao.prepareStatement(
+                "UPDATE reservas SET start_time = ?, end_time = ?, topic = ?, participants = ? WHERE id = ?")) {
+            ps.setString(1, startTime);
+            ps.setString(2, endTime);
+            ps.setString(3, topic);
+            ps.setInt(4, participants);
+            ps.setLong(5, id);
+            ps.executeUpdate();
+        }
+    }
+
+    /** delete_reservation: apaga a reserva e libera a sala na hora. */
+    public synchronized void apagarReserva(long id) throws SQLException {
+        try (PreparedStatement ps = conexao.prepareStatement("DELETE FROM reservas WHERE id = ?")) {
+            ps.setLong(1, id);
+            ps.executeUpdate();
+        }
+    }
+
+    /** Regra 9.1: reserva ativa e a que ainda nao terminou (date + end_time no futuro, hora do servidor). */
+    public static boolean reservaAtiva(String date, String endTime) {
+        return (date + " " + endTime).compareTo(agora()) > 0;
+    }
+
+    /** Data e hora atuais do servidor (America/Sao_Paulo), usadas na regra do passado (9.3). */
+    public static LocalDateTime agoraServidor() {
+        return LocalDateTime.now(FUSO);
     }
 
     /** Reservas da sala na data, em ordem de horario, para a agenda do read_room (protocolo 8.5). */

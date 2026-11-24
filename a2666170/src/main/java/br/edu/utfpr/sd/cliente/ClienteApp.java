@@ -62,7 +62,8 @@ import javafx.stage.Stage;
  * e envia as mensagens do CRUD do proprio cadastro, exibindo todos os JSONs trocados.
  * O login e o mesmo para todos; o role devolvido decide a interface: usuario comum ve "Minha conta",
  * administrador ve tambem a aba "Administracao" (operacoes admin_*). O role so monta a tela (protocolo 3.14):
- * quem libera as operacoes e o servidor.
+ * quem libera as operacoes e o servidor. A aba "Reservas" vale para qualquer usuario logado: disponibilidade,
+ * criar, ler, alterar e cancelar as proprias reservas.
  */
 public class ClienteApp extends Application {
 
@@ -92,6 +93,9 @@ public class ClienteApp extends Application {
     private String meuUsuario;
 
     private final BooleanProperty ocupado = new SimpleBooleanProperty(false);
+    // Requisicoes enviadas e ainda sem resposta (thread da interface). Uma operacao pode disparar recargas
+    // automaticas logo em seguida; o cliente so fica livre quando todas terminam
+    private int pendentes;
     private final BooleanProperty conectado = new SimpleBooleanProperty(false);
     private final BooleanProperty logado = new SimpleBooleanProperty(false);
 
@@ -179,6 +183,43 @@ public class ClienteApp extends Application {
     private final Label contagemReservas = new Label("Ainda nao listado.");
     private final Label retornoSalas = retorno();
 
+    // Aba Reservas (qualquer usuario logado)
+    private Tab abaReservas;
+    private final TableView<JsonObject> resTabelaSalas = new TableView<>();
+    private final Label resContagemSalas = new Label("Ainda nao listado.");
+    private final TextField resFiltroData = new TextField();
+    private final ComboBox<String> resFiltroInicio = listaHorarios(Horarios.INICIOS);
+    private final ComboBox<String> resFiltroFim = listaHorarios(Horarios.FINS);
+    private final TextField resFiltroCapacidade = new TextField();
+    private final TextField resSala = new TextField();
+    private final TextField resData = new TextField();
+    private final ComboBox<String> resInicio = listaHorarios(Horarios.INICIOS);
+    private final ComboBox<String> resFim = listaHorarios(Horarios.FINS);
+    private final TableView<JsonObject> resTabelaAgenda = new TableView<>();
+    private final Label resContagemAgenda = new Label("Escolha a sala e a data e clique em Ver horarios do dia.");
+    private final Label resDisponivel = valorLido();
+    private final TextField resTopico = new TextField();
+    private final TextField resParticipantes = new TextField();
+    private final TableView<JsonObject> resTabelaMinhas = new TableView<>();
+    private final Label resContagemMinhas = new Label("Ainda nao listado.");
+    private final TextField resMinhasData = new TextField();
+    private final TextField resMinhasSala = new TextField();
+    private final TextField resReservaId = new TextField();
+    private final Label resLidaId = valorLido();
+    private final Label resLidaSala = valorLido();
+    private final Label resLidaUsuario = valorLido();
+    private final Label resLidaData = valorLido();
+    private final Label resLidaHorario = valorLido();
+    private final Label resLidaTopico = valorLido();
+    private final Label resLidaParticipantes = valorLido();
+    private final Label resLidaCriadaEm = valorLido();
+    // update_reservation: "" (primeiro item / campo em branco) = nao alterar
+    private final ComboBox<String> resNovoInicio = listaHorarios(Horarios.INICIOS);
+    private final ComboBox<String> resNovoFim = listaHorarios(Horarios.FINS);
+    private final TextField resNovoTopico = new TextField();
+    private final TextField resNovosParticipantes = new TextField();
+    private final Label retornoReservas = retorno();
+
     private final TextField campoJsonManual = new TextField();
 
     @Override
@@ -187,9 +228,11 @@ public class ClienteApp extends Application {
         abaConta = new Tab("Minha conta", comRetornoFixo(retornoConta, conteudoConta()));
         abaAdmin = new Tab("Administracao", comRetornoFixo(retornoAdmin, conteudoAdmin()));
         abaSalas = new Tab("Salas", comRetornoFixo(retornoSalas, conteudoSalas()));
-        abas.getTabs().addAll(abaLogin, abaConta);
+        abaReservas = new Tab("Reservas", comRetornoFixo(retornoReservas, conteudoReservas()));
+        abas.getTabs().addAll(abaLogin, abaConta, abaReservas);
         abas.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
         abaConta.disableProperty().bind(logado.not());
+        abaReservas.disableProperty().bind(logado.not());
 
         SplitPane centro = new SplitPane(abas, areaJson());
         centro.setDividerPositions(0.42);
@@ -506,6 +549,163 @@ public class ClienteApp extends Application {
         return conteudo;
     }
 
+    /**
+     * Aba Reservas (versao final, itens b a f): o usuario escolhe a sala, ve os horarios vagos do dia, confere a
+     * disponibilidade de um periodo, reserva, consulta as proprias reservas (lista e por ID), altera e cancela.
+     */
+    private VBox conteudoReservas() {
+        // 1. Salas: list_rooms, liberado para qualquer usuario logado
+        resTabelaSalas.setPlaceholder(new Label("Clique em Listar salas para pedir as salas ao servidor."));
+        resTabelaSalas.getColumns().add(colunaJson("room_id", 60));
+        resTabelaSalas.getColumns().add(colunaJson("name", 130));
+        resTabelaSalas.getColumns().add(colunaJson("capacity", 70));
+        resTabelaSalas.getColumns().add(colunaJson("location", 120));
+        resTabelaSalas.getColumns().add(coluna("room_status", 120, s -> statusLegivel(texto(s, "room_status"))));
+        resTabelaSalas.getColumns().add(colunaJson("available", 70));
+        resTabelaSalas.getColumns().add(coluna("slots", 240, s -> Horarios.resumo(GradeHorarios.lerSlots(s))));
+        resTabelaSalas.setPrefHeight(180);
+        resTabelaSalas.getSelectionModel().selectedItemProperty().addListener((obs, antes, sala) -> {
+            if (sala != null) {
+                resSala.setText(texto(sala, "room_id"));
+            }
+        });
+        resFiltroData.setPromptText("AAAA-MM-DD");
+        resFiltroCapacidade.setPromptText("ex.: 6");
+        GridPane filtros = formulario(
+                "Data", resFiltroData,
+                "Inicio", resFiltroInicio,
+                "Fim", resFiltroFim,
+                "Cap. minima", resFiltroCapacidade);
+        Label dicaFiltros = new Label("Filtros opcionais (em branco = nao enviados). Com data, inicio e fim, cada sala "
+                + "vem com \"available\" (livre no periodo). Clique numa linha para escolher a sala.");
+        dicaFiltros.getStyleClass().add("dica");
+        dicaFiltros.setWrapText(true);
+        resContagemSalas.getStyleClass().add("contador");
+        VBox cartaoSalas = cartao("Salas", "Envia list_rooms.", filtros, dicaFiltros,
+                botao("Listar salas (list_rooms)", this::resListRooms), resContagemSalas, resTabelaSalas);
+
+        // 2. Sala, dia e horario escolhidos: base da disponibilidade e da nova reserva
+        resSala.setPromptText("room_id, ex.: 1");
+        resData.setPromptText("AAAA-MM-DD");
+        GridPane escolha = formulario(
+                "Sala (room_id)", resSala,
+                "Data", resData,
+                "Inicio", resInicio,
+                "Fim", resFim);
+        resTabelaAgenda.setPlaceholder(new Label("Sem agenda carregada."));
+        resTabelaAgenda.getColumns().add(colunaJson("slot", 60));
+        resTabelaAgenda.getColumns().add(colunaJson("start_time", 80));
+        resTabelaAgenda.getColumns().add(colunaJson("end_time", 80));
+        resTabelaAgenda.getColumns().add(colunaJson("slot_status", 100));
+        resTabelaAgenda.getColumns().add(colunaJson("user", 100));
+        resTabelaAgenda.getColumns().add(colunaJson("reservation_id", 100));
+        resTabelaAgenda.setPrefHeight(170);
+        // Clicar num horario preenche o inicio e o fim com a aula escolhida
+        resTabelaAgenda.getSelectionModel().selectedItemProperty().addListener((obs, antes, item) -> {
+            if (item != null && Horarios.INICIOS.contains(texto(item, "start_time"))) {
+                resInicio.getSelectionModel().select(texto(item, "start_time"));
+                resFim.getSelectionModel().select(texto(item, "end_time"));
+            }
+        });
+        resContagemAgenda.getStyleClass().add("contador");
+        resContagemAgenda.setWrapText(true);
+        GridPane disponibilidade = new GridPane();
+        disponibilidade.setHgap(12);
+        disponibilidade.addRow(0, new Label("Disponivel no periodo:"), resDisponivel);
+        Label dicaDisponibilidade = new Label("\"Ver horarios do dia\" envia read_room com a data: cada aula em que a "
+                + "sala funciona nesse dia aparece como livre ou indisponivel (e quem reservou). Clique num horario para "
+                + "usa-lo como inicio e fim. \"Verificar periodo\" envia check_availability: e so informativo, nao "
+                + "reserva nada. Inicio e fim sao comeco e termino de aulas da UTFPR (13:00 a 14:40 = T1 e T2).");
+        dicaDisponibilidade.getStyleClass().add("dica");
+        dicaDisponibilidade.setWrapText(true);
+        HBox botoesDisponibilidade = new HBox(8,
+                botao("Ver horarios do dia (read_room)", this::resVerAgenda),
+                botao("Verificar periodo (check_availability)", this::checkAvailability));
+        VBox cartaoDisponibilidade = cartao("Disponibilidade da sala",
+                "Sala, dia e horarios vagos.", escolha, dicaDisponibilidade, botoesDisponibilidade, disponibilidade,
+                resContagemAgenda, resTabelaAgenda);
+
+        // 3. Nova reserva: usa a sala, a data e o periodo escolhidos acima
+        resTopico.setPromptText("Reuniao de projeto");
+        resParticipantes.setPromptText("6");
+        Label dicaNova = new Label("Usa a sala, a data, o inicio e o fim escolhidos em \"Disponibilidade da sala\". "
+                + "Topico: ate 60 letras, numeros, espacos, ',', '.' ou '-', sem acentos. Participantes: ate a "
+                + "capacidade da sala.");
+        dicaNova.getStyleClass().add("dica");
+        dicaNova.setWrapText(true);
+        Button reservar = botao("Reservar (create_reservation)", this::createReservation);
+        reservar.getStyleClass().add("botao-principal");
+        VBox cartaoNova = cartao("Nova reserva", "Envia create_reservation. O servidor devolve o reservation_id.",
+                formulario("Topico", resTopico, "Participantes", resParticipantes), dicaNova, reservar);
+
+        // 4. Minhas reservas: list_reservations (scope mine) e leitura por ID
+        resTabelaMinhas.setPlaceholder(new Label("Nenhuma reserva listada."));
+        for (String campo : new String[] {"reservation_id", "room_id", "name", "date", "start_time", "end_time",
+                "topic", "participants"}) {
+            resTabelaMinhas.getColumns().add(colunaJson(campo, 90));
+        }
+        resTabelaMinhas.setPrefHeight(180);
+        resTabelaMinhas.getSelectionModel().selectedItemProperty().addListener((obs, antes, item) -> {
+            if (item != null) {
+                resReservaId.setText(texto(item, "reservation_id"));
+            }
+        });
+        resMinhasData.setPromptText("AAAA-MM-DD (opcional)");
+        resMinhasSala.setPromptText("room_id (opcional)");
+        resContagemMinhas.getStyleClass().add("contador");
+        VBox cartaoMinhas = cartao("Minhas reservas",
+                "Envia list_reservations com scope \"mine\": salas, dias e horarios reservados por voce. "
+                        + "Clique numa linha para escolher a reserva alvo.",
+                formulario("Data", resMinhasData, "Sala", resMinhasSala),
+                botao("Listar minhas reservas (list_reservations)", this::resListReservations), resContagemMinhas,
+                resTabelaMinhas);
+
+        resReservaId.setPromptText("reservation_id, ex.: 27");
+        GridPane dados = new GridPane();
+        dados.setHgap(12);
+        dados.setVgap(6);
+        String[] rotulos = {"reservation_id", "Sala", "Usuario", "Data", "Horario", "Topico", "Participantes",
+                "Criada em"};
+        Label[] valores = {resLidaId, resLidaSala, resLidaUsuario, resLidaData, resLidaHorario, resLidaTopico,
+                resLidaParticipantes, resLidaCriadaEm};
+        for (int i = 0; i < rotulos.length; i++) {
+            dados.addRow(i, new Label(rotulos[i] + ":"), valores[i]);
+        }
+        VBox cartaoLer = cartao("Reserva alvo (por ID)",
+                "Enviada como reservation_id. \"Ler\" envia read_reservation.",
+                formulario("reservation_id", resReservaId),
+                botao("Ler reserva (read_reservation)", this::readReservation), dados);
+
+        // 5. Atualizar reserva
+        resNovoTopico.setPromptText("em branco = nao alterar");
+        resNovosParticipantes.setPromptText("em branco = nao alterar");
+        GridPane formAtualizar = formulario(
+                "Novo inicio", resNovoInicio,
+                "Novo fim", resNovoFim,
+                "Novo topico", resNovoTopico,
+                "Participantes", resNovosParticipantes);
+        Label dicaAtualizar = new Label("Campos em branco vao como \"\" e nao sao alterados (pelo menos um precisa "
+                + "ser preenchido). A sala e o dia nao mudam: para trocar, cancele e faca outra reserva. So o dono "
+                + "altera a reserva.");
+        dicaAtualizar.getStyleClass().add("dica");
+        dicaAtualizar.setWrapText(true);
+        VBox cartaoAtualizar = cartao("Atualizar reserva", "Envia update_reservation para a reserva alvo.",
+                formAtualizar, dicaAtualizar,
+                botao("Atualizar reserva alvo (update_reservation)", this::updateReservation));
+
+        // 6. Cancelar / liberar a sala
+        Button cancelar = botao("Cancelar reserva / liberar sala (delete_reservation)", this::deleteReservation);
+        cancelar.getStyleClass().add("botao-perigo");
+        VBox cartaoCancelar = cartao("Cancelar reserva",
+                "Envia delete_reservation: cancela a reserva alvo e libera a sala na hora. So reservas ativas "
+                        + "(que ainda nao terminaram).", cancelar);
+
+        VBox conteudo = new VBox(12, cartaoSalas, cartaoDisponibilidade, cartaoNova, cartaoMinhas, cartaoLer,
+                cartaoAtualizar, cartaoCancelar);
+        conteudo.setPadding(new Insets(12));
+        return conteudo;
+    }
+
     private VBox areaJson() {
         VBox.setVgrow(painelJson, Priority.ALWAYS);
         campoJsonManual.setPromptText("{\"op\": \"...\"}  - enviado exatamente como digitado");
@@ -765,31 +965,309 @@ public class ClienteApp extends Application {
      *                invalidos, a recarga nao e enviada
      */
     private void listRooms(boolean recarga) {
-        String date = filtroData.getText().trim();
-        String inicio = valorOuVazio(filtroInicio);
-        String fim = valorOuVazio(filtroFim);
-        String minCapacity = filtroCapacidade.getText().trim();
-        int trio = (date.isEmpty() ? 0 : 1) + (inicio.isEmpty() ? 0 : 1) + (fim.isEmpty() ? 0 : 1);
-        String[] problemas = {
-                trio == 1 || trio == 2 ? "Informe data, inicio e fim juntos, ou deixe os tres em branco." : null,
-                date.isEmpty() ? null : ValidacaoSala.date(date),
-                trio == 3 ? ValidacaoSala.periodo(inicio, fim) : null,
-                minCapacity.isEmpty() ? null : ValidacaoSala.minCapacity(minCapacity)};
-        if (recarga ? Arrays.stream(problemas).anyMatch(Objects::nonNull) : !dadosValidos(retornoSalas, problemas)) {
+        JsonObject req = requisicaoListRooms(retornoSalas, recarga, filtroData, filtroInicio, filtroFim,
+                filtroCapacidade);
+        if (req == null) {
             return;
         }
-
-        JsonObject req = requisicaoComToken("list_rooms");
-        adicionarSePreenchido(req, "date", date);
-        adicionarSePreenchido(req, "start_time", inicio);
-        adicionarSePreenchido(req, "end_time", fim);
-        adicionarSePreenchido(req, "min_capacity", minCapacity);
         enviar(req, retornoSalas, recarga, resp -> {
             if (sucesso(resp)) {
                 tabelaSalas.setItems(FXCollections.observableArrayList(objetos(resp, "rooms")));
                 contagemSalas.setText("count: " + texto(resp, "count") + " sala(s)");
             }
         });
+    }
+
+    /**
+     * Monta o list_rooms com os filtros opcionais preenchidos (protocolo 2.14: filtro em branco nao e enviado).
+     * Devolve null se algum filtro estiver invalido; na recarga automatica nao mostra o aviso.
+     */
+    private JsonObject requisicaoListRooms(Label retorno, boolean recarga, TextField campoData,
+                                           ComboBox<String> campoInicio, ComboBox<String> campoFim,
+                                           TextField campoCapacidade) {
+        String date = campoData.getText().trim();
+        String inicio = valorOuVazio(campoInicio);
+        String fim = valorOuVazio(campoFim);
+        String minCapacity = campoCapacidade.getText().trim();
+        int trio = (date.isEmpty() ? 0 : 1) + (inicio.isEmpty() ? 0 : 1) + (fim.isEmpty() ? 0 : 1);
+        String[] problemas = {
+                trio == 1 || trio == 2 ? "Informe data, inicio e fim juntos, ou deixe os tres em branco." : null,
+                date.isEmpty() ? null : ValidacaoSala.date(date),
+                trio == 3 ? ValidacaoSala.periodo(inicio, fim) : null,
+                minCapacity.isEmpty() ? null : ValidacaoSala.minCapacity(minCapacity)};
+        if (recarga ? Arrays.stream(problemas).anyMatch(Objects::nonNull) : !dadosValidos(retorno, problemas)) {
+            return null;
+        }
+        JsonObject req = requisicaoComToken("list_rooms");
+        adicionarSePreenchido(req, "date", date);
+        adicionarSePreenchido(req, "start_time", inicio);
+        adicionarSePreenchido(req, "end_time", fim);
+        adicionarSePreenchido(req, "min_capacity", minCapacity);
+        return req;
+    }
+
+    // ------------------------------------------------------------------ reservas
+
+    private void resListRooms() {
+        JsonObject req = requisicaoListRooms(retornoReservas, false, resFiltroData, resFiltroInicio, resFiltroFim,
+                resFiltroCapacidade);
+        if (req == null) {
+            return;
+        }
+        enviar(req, retornoReservas, resp -> {
+            if (sucesso(resp)) {
+                resTabelaSalas.setItems(FXCollections.observableArrayList(objetos(resp, "rooms")));
+                resContagemSalas.setText("count: " + texto(resp, "count") + " sala(s)");
+            }
+        });
+    }
+
+    /** read_room com a data escolhida: horarios da sala nesse dia, livres ou indisponiveis (protocolo 8.5). */
+    private void resVerAgenda() {
+        resVerAgenda(false);
+    }
+
+    private void resVerAgenda(boolean recarga) {
+        String roomId = resSala.getText().trim();
+        String date = resData.getText().trim();
+        String[] problemas = {ValidacaoSala.roomId(roomId), ValidacaoSala.date(date)};
+        if (recarga ? Arrays.stream(problemas).anyMatch(Objects::nonNull) : !dadosValidos(retornoReservas, problemas)) {
+            return;
+        }
+        JsonObject req = requisicaoComToken("read_room");
+        req.addProperty("room_id", roomId);
+        req.addProperty("date", date);
+        enviar(req, retornoReservas, recarga, resp -> {
+            resTabelaAgenda.getItems().clear();
+            if (!sucesso(resp)) {
+                resContagemAgenda.setText("Agenda nao carregada.");
+                return;
+            }
+            List<JsonObject> agenda = objetos(resp, "agenda");
+            resTabelaAgenda.setItems(FXCollections.observableArrayList(agenda));
+            if (!resp.has("agenda")) {
+                resContagemAgenda.setText("O servidor nao devolveu a agenda.");
+                return;
+            }
+            List<String> vagos = agenda.stream().filter(h -> "livre".equals(texto(h, "slot_status")))
+                    .map(h -> texto(h, "slot") + " (" + texto(h, "start_time") + "-" + texto(h, "end_time") + ")")
+                    .toList();
+            resContagemAgenda.setText("Sala " + texto(resp, "name") + " em " + date + ": " + agenda.size()
+                    + " horario(s) de funcionamento nesse dia" + ("inactive".equals(texto(resp, "room_status"))
+                    ? " (sala inactive: indisponivel)" : "") + ". Vagos: "
+                    + (vagos.isEmpty() ? "nenhum" : String.join(", ", vagos)) + ".");
+        });
+    }
+
+    private void checkAvailability() {
+        String roomId = resSala.getText().trim();
+        String date = resData.getText().trim();
+        String inicio = valorOuVazio(resInicio);
+        String fim = valorOuVazio(resFim);
+        if (!dadosValidos(retornoReservas, ValidacaoSala.roomId(roomId), ValidacaoSala.date(date),
+                ValidacaoSala.periodo(inicio, fim))) {
+            return;
+        }
+        JsonObject req = requisicaoComToken("check_availability");
+        req.addProperty("room_id", roomId);
+        req.addProperty("date", date);
+        req.addProperty("start_time", inicio);
+        req.addProperty("end_time", fim);
+        enviar(req, retornoReservas, resp -> {
+            if (sucesso(resp)) {
+                boolean livre = "true".equals(texto(resp, "available"));
+                resDisponivel.setText((livre ? "SIM" : "NAO") + " - sala " + roomId + ", " + date + ", " + inicio
+                        + " a " + fim + " (available \"" + texto(resp, "available") + "\")");
+            } else {
+                resDisponivel.setText("-");
+            }
+        });
+    }
+
+    private void createReservation() {
+        String roomId = resSala.getText().trim();
+        String date = resData.getText().trim();
+        String inicio = valorOuVazio(resInicio);
+        String fim = valorOuVazio(resFim);
+        String topic = resTopico.getText().trim();
+        String participants = resParticipantes.getText().trim();
+        if (!dadosValidos(retornoReservas, ValidacaoSala.roomId(roomId), ValidacaoSala.date(date),
+                ValidacaoSala.periodo(inicio, fim), ValidacaoSala.topic(topic),
+                ValidacaoSala.participants(participants))) {
+            return;
+        }
+        JsonObject req = requisicaoComToken("create_reservation");
+        req.addProperty("room_id", roomId);
+        req.addProperty("date", date);
+        req.addProperty("start_time", inicio);
+        req.addProperty("end_time", fim);
+        req.addProperty("topic", topic);
+        req.addProperty("participants", participants);
+        enviar(req, retornoReservas, resp -> {
+            if (sucesso(resp)) {
+                // Codigos de status: no 201 o cliente guarda o id devolvido
+                String id = texto(resp, "reservation_id");
+                resReservaId.setText(id);
+                mostrar(retornoReservas, "sucesso", texto(resp, "status") + " - " + texto(resp, "message")
+                        + " (reservation_id " + id + ")");
+                resTopico.clear();
+                resParticipantes.clear();
+                resDisponivel.setText("-");
+                resListReservations(true);
+                resVerAgenda(true);
+            }
+        });
+    }
+
+    private void resListReservations() {
+        resListReservations(false);
+    }
+
+    /** list_reservations com scope "mine"; data e sala so vao quando preenchidas (protocolo 2.14). */
+    private void resListReservations(boolean recarga) {
+        String date = resMinhasData.getText().trim();
+        String roomId = resMinhasSala.getText().trim();
+        String[] problemas = {date.isEmpty() ? null : ValidacaoSala.date(date),
+                roomId.isEmpty() ? null : ValidacaoSala.roomId(roomId)};
+        if (recarga ? Arrays.stream(problemas).anyMatch(Objects::nonNull) : !dadosValidos(retornoReservas, problemas)) {
+            return;
+        }
+        JsonObject req = requisicaoComToken("list_reservations");
+        req.addProperty("scope", "mine");
+        adicionarSePreenchido(req, "date", date);
+        adicionarSePreenchido(req, "room_id", roomId);
+        enviar(req, retornoReservas, recarga, resp -> {
+            if (sucesso(resp)) {
+                resTabelaMinhas.setItems(FXCollections.observableArrayList(objetos(resp, "reservations")));
+                resContagemMinhas.setText("count: " + texto(resp, "count") + " reserva(s)");
+            }
+        });
+    }
+
+    private void readReservation() {
+        String id = reservaAlvoValida();
+        if (id == null) {
+            return;
+        }
+        JsonObject req = requisicaoComToken("read_reservation");
+        req.addProperty("reservation_id", id);
+        enviar(req, retornoReservas, resp -> {
+            limparLeituraReserva();
+            if (sucesso(resp)) {
+                resLidaId.setText(texto(resp, "reservation_id"));
+                resLidaSala.setText(texto(resp, "name") + " (room_id " + texto(resp, "room_id") + ")");
+                resLidaUsuario.setText(texto(resp, "user"));
+                resLidaData.setText(texto(resp, "date"));
+                resLidaHorario.setText(texto(resp, "start_time") + " a " + texto(resp, "end_time"));
+                resLidaTopico.setText(texto(resp, "topic"));
+                resLidaParticipantes.setText(texto(resp, "participants"));
+                resLidaCriadaEm.setText(texto(resp, "created_at"));
+            }
+            recarregarReservasSeNaoEncontrada(resp);
+        });
+    }
+
+    private void updateReservation() {
+        String id = reservaAlvoValida();
+        if (id == null) {
+            return;
+        }
+        String inicio = valorOuVazio(resNovoInicio);
+        String fim = valorOuVazio(resNovoFim);
+        String topic = resNovoTopico.getText().trim();
+        String participants = resNovosParticipantes.getText().trim();
+        // Campo vazio significa "nao alterar", entao so os preenchidos sao conferidos (regra 2.11)
+        if (!dadosValidos(retornoReservas,
+                inicio.isEmpty() && fim.isEmpty() && topic.isEmpty() && participants.isEmpty()
+                        ? "Preencha pelo menos um campo para atualizar." : null,
+                !inicio.isEmpty() && !fim.isEmpty() ? ValidacaoSala.periodo(inicio, fim) : null,
+                topic.isEmpty() ? null : ValidacaoSala.topic(topic),
+                participants.isEmpty() ? null : ValidacaoSala.participants(participants))) {
+            return;
+        }
+        // Regra 9.10: room_id e date nao sao enviados (a sala e o dia da reserva nao mudam)
+        JsonObject req = requisicaoComToken("update_reservation");
+        req.addProperty("reservation_id", id);
+        req.addProperty("start_time", inicio);
+        req.addProperty("end_time", fim);
+        req.addProperty("topic", topic);
+        req.addProperty("participants", participants);
+        enviar(req, retornoReservas, resp -> {
+            if (sucesso(resp)) {
+                resNovoInicio.getSelectionModel().select(SEM_FILTRO);
+                resNovoFim.getSelectionModel().select(SEM_FILTRO);
+                resNovoTopico.clear();
+                resNovosParticipantes.clear();
+                limparLeituraReserva();
+                resListReservations(true);
+            }
+            recarregarReservasSeNaoEncontrada(resp);
+        });
+    }
+
+    private void deleteReservation() {
+        String id = reservaAlvoValida();
+        if (id == null) {
+            return;
+        }
+        Alert confirmacao = new Alert(Alert.AlertType.CONFIRMATION,
+                "A reserva " + id + " sera cancelada e a sala liberada.", ButtonType.OK, ButtonType.CANCEL);
+        confirmacao.setHeaderText("Cancelar a reserva " + id + "?");
+        if (confirmacao.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) {
+            return;
+        }
+        JsonObject req = requisicaoComToken("delete_reservation");
+        req.addProperty("reservation_id", id);
+        enviar(req, retornoReservas, resp -> {
+            if (sucesso(resp)) {
+                resReservaId.clear();
+                limparLeituraReserva();
+                resListReservations(true);
+                resVerAgenda(true);
+            }
+            recarregarReservasSeNaoEncontrada(resp);
+        });
+    }
+
+    /** Codigos de status: no 404 o cliente informa e recarrega a listagem. */
+    private void recarregarReservasSeNaoEncontrada(JsonObject resp) {
+        if ("404".equals(texto(resp, "status")) && token != null) {
+            resListReservations(true);
+        }
+    }
+
+    private String reservaAlvoValida() {
+        String id = resReservaId.getText().trim();
+        return dadosValidos(retornoReservas, ValidacaoSala.reservationId(id)) ? id : null;
+    }
+
+    private void limparLeituraReserva() {
+        for (Label l : new Label[] {resLidaId, resLidaSala, resLidaUsuario, resLidaData, resLidaHorario,
+                resLidaTopico, resLidaParticipantes, resLidaCriadaEm}) {
+            l.setText("-");
+        }
+    }
+
+    /** Dados de reserva nao ficam na tela depois que a sessao termina. */
+    private void limparDadosReservas() {
+        resTabelaSalas.getItems().clear();
+        resContagemSalas.setText("Ainda nao listado.");
+        resTabelaAgenda.getItems().clear();
+        resContagemAgenda.setText("Escolha a sala e a data e clique em Ver horarios do dia.");
+        resTabelaMinhas.getItems().clear();
+        resContagemMinhas.setText("Ainda nao listado.");
+        for (TextField campo : new TextField[] {resFiltroData, resFiltroCapacidade, resSala, resData, resTopico,
+                resParticipantes, resMinhasData, resMinhasSala, resReservaId, resNovoTopico, resNovosParticipantes}) {
+            campo.clear();
+        }
+        for (ComboBox<String> lista : List.of(resFiltroInicio, resFiltroFim, resInicio, resFim, resNovoInicio,
+                resNovoFim)) {
+            lista.getSelectionModel().select(SEM_FILTRO);
+        }
+        resDisponivel.setText("-");
+        limparLeituraReserva();
+        retornoReservas.setVisible(false);
+        retornoReservas.setManaged(false);
     }
 
     private void readRoom() {
@@ -1140,6 +1618,7 @@ public class ClienteApp extends Application {
     private void executar(TarefaRede tarefa, Consumer<JsonObject> aoTerminar) {
         String ip = campoIp.getText().trim();
         String porta = campoPorta.getText().trim();
+        pendentes++;
         ocupado.set(true);
         rede.submit(() -> {
             JsonObject resultado = null;
@@ -1159,7 +1638,8 @@ public class ClienteApp extends Application {
             JsonObject r = resultado;
             String f = falha;
             Platform.runLater(() -> {
-                ocupado.set(false);
+                pendentes--;
+                ocupado.set(pendentes > 0);
                 if (f != null) {
                     System.err.println(f);
                     painelJson.evento("", f);
@@ -1278,6 +1758,7 @@ public class ClienteApp extends Application {
         servidorDoToken = null;
         meuUsuario = null;
         limparDadosLidos();
+        limparDadosReservas();
         atualizarSessao();
     }
 
@@ -1370,6 +1851,9 @@ public class ClienteApp extends Application {
         }
         if (atual == abaSalas) {
             return retornoSalas;
+        }
+        if (atual == abaReservas) {
+            return retornoReservas;
         }
         return atual == abaAdmin ? retornoAdmin : retornoLogin;
     }

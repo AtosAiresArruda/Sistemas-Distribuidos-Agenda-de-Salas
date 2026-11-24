@@ -18,7 +18,11 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import javafx.animation.Animation;
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
 import javafx.application.Application;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
@@ -54,6 +58,7 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
+import javafx.util.Duration;
 
 /**
  * Interface grafica do servidor: pede a porta, inicia o servidor e monitora as threads.
@@ -114,6 +119,13 @@ public class ServidorApp extends Application {
     private final Label tituloAdmins = new Label("Whitelist de admin - tokens de administradores");
     private final Label tituloUsuarios = new Label("Tokens de usuarios comuns");
 
+    // Painel "Usuarios logados" (item h da versao final): atualizado a cada mudanca nas listas de tokens
+    private final TableView<BancoDados.Logado> tabelaLogados = new TableView<>();
+    private final Label resumoLogados = new Label("0 usuario(s) logado(s)");
+    private final AtomicBoolean atualizacaoPendente = new AtomicBoolean();
+    // Pega as sessoes que expiram por 30 min sem uso (nao ha evento nesse caso)
+    private final Timeline relogioLogados = new Timeline(new KeyFrame(Duration.seconds(5), e -> atualizarLogados()));
+
     private BancoDados banco;
     private ServerSocket serverSocket;
 
@@ -142,10 +154,13 @@ public class ServidorApp extends Application {
         palco.setMinHeight(600);
         palco.show();
         campoPorta.requestFocus();
+        relogioLogados.setCycleCount(Animation.INDEFINITE);
+        relogioLogados.play();
     }
 
     @Override
     public void stop() {
+        relogioLogados.stop();
         pararServidor();
     }
 
@@ -227,7 +242,10 @@ public class ServidorApp extends Application {
     }
 
     private SplitPane areaMonitor() {
-        SplitPane superior = new SplitPane(painelThreads(), painelThread);
+        SplitPane esquerda = new SplitPane(painelThreads(), painelLogados());
+        esquerda.setOrientation(Orientation.VERTICAL);
+        esquerda.setDividerPositions(0.58);
+        SplitPane superior = new SplitPane(esquerda, painelThread);
         superior.setDividerPositions(0.52);
 
         SplitPane area = new SplitPane(superior, painelGeral);
@@ -290,6 +308,77 @@ public class ServidorApp extends Application {
         painel.getStyleClass().add("painel-json");
         painel.setPadding(new Insets(8));
         return painel;
+    }
+
+    /**
+     * Lista de usuarios logados (sessoes ativas nas duas listas de tokens), sempre atualizada: muda na hora com
+     * login, logout, queda de conexao, remocao de conta, promocao ou rebaixamento, e a cada 5 s pega as expiracoes.
+     */
+    private VBox painelLogados() {
+        Label titulo = new Label("Usuarios logados");
+        titulo.getStyleClass().add("titulo-secao");
+        resumoLogados.getStyleClass().add("contador");
+
+        tabelaLogados.setPlaceholder(new Label("Nenhum usuario logado."));
+        TableColumn<BancoDados.Logado, String> user = colunaLogado("user", 100, BancoDados.Logado::user);
+        TableColumn<BancoDados.Logado, String> email = colunaLogado("email", 170, BancoDados.Logado::email);
+        TableColumn<BancoDados.Logado, String> perfil = colunaLogado("perfil", 60, BancoDados.Logado::role);
+        TableColumn<BancoDados.Logado, String> uso = colunaLogado("ultimo uso", 80, BancoDados.Logado::ultimoUso);
+        TableColumn<BancoDados.Logado, String> token = colunaLogado("token", 110,
+                l -> l.token().substring(0, 12) + "...");
+        tabelaLogados.getColumns().addAll(List.of(user, email, perfil, uso, token));
+        tabelaLogados.setColumnResizePolicy(TableView.UNCONSTRAINED_RESIZE_POLICY);
+        VBox.setVgrow(tabelaLogados, Priority.ALWAYS);
+
+        Region espaco = new Region();
+        HBox.setHgrow(espaco, Priority.ALWAYS);
+        HBox cabecalho = new HBox(8, titulo, espaco, resumoLogados);
+        cabecalho.setAlignment(Pos.CENTER_LEFT);
+        VBox painel = new VBox(6, cabecalho, tabelaLogados);
+        painel.getStyleClass().add("painel-json");
+        painel.setPadding(new Insets(8));
+        return painel;
+    }
+
+    private static TableColumn<BancoDados.Logado, String> colunaLogado(String titulo, double largura,
+                                                                      Function<BancoDados.Logado, String> valor) {
+        TableColumn<BancoDados.Logado, String> coluna = new TableColumn<>(titulo);
+        coluna.setPrefWidth(largura);
+        coluna.setCellValueFactory(c -> new SimpleStringProperty(valor.apply(c.getValue())));
+        return coluna;
+    }
+
+    /** Chamado pelas threads dos clientes a cada mudanca de sessao; junta as mudancas numa unica releitura. */
+    private void agendarAtualizacaoLogados() {
+        if (atualizacaoPendente.compareAndSet(false, true)) {
+            Platform.runLater(() -> {
+                atualizacaoPendente.set(false);
+                atualizarLogados();
+            });
+        }
+    }
+
+    /** Rele as sessoes ativas (tokens vencidos saem das listas nessa leitura). */
+    private void atualizarLogados() {
+        if (banco == null) {
+            return;
+        }
+        List<BancoDados.Logado> logados;
+        try {
+            logados = banco.usuariosLogados();
+        } catch (SQLException e) {
+            System.err.println("Nao foi possivel ler os usuarios logados: " + e.getMessage());
+            return;
+        }
+        BancoDados.Logado selecionado = tabelaLogados.getSelectionModel().getSelectedItem();
+        tabelaLogados.setItems(FXCollections.observableArrayList(logados));
+        if (selecionado != null) {
+            logados.stream().filter(l -> l.token().equals(selecionado.token())).findFirst()
+                    .ifPresent(l -> tabelaLogados.getSelectionModel().select(l));
+        }
+        long admins = logados.stream().filter(l -> "admin".equals(l.role())).count();
+        resumoLogados.setText(logados.size() + " usuario(s) logado(s) - " + admins + " admin, "
+                + (logados.size() - admins) + " comum");
     }
 
     private static TableColumn<InfoThread, String> coluna(String titulo, double largura,
@@ -471,12 +560,19 @@ public class ServidorApp extends Application {
             return true;
         }
         try {
-            banco = new BancoDados(ARQUIVO_BANCO);
+            usarBanco(new BancoDados(ARQUIVO_BANCO));
             return true;
         } catch (SQLException e) {
             erro("Banco de dados", "Nao foi possivel abrir o banco " + ARQUIVO_BANCO + ": " + e.getMessage());
             return false;
         }
+    }
+
+    /** Liga a interface ao banco: a lista de usuarios logados passa a acompanhar cada mudanca de sessao. */
+    void usarBanco(BancoDados novo) {
+        banco = novo;
+        banco.setOuvinteSessoes(this::agendarAtualizacaoLogados);
+        atualizarLogados();
     }
 
     private void iniciarServidor() {

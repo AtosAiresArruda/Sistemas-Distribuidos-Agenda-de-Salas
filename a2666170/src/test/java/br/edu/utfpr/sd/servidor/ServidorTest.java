@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -26,6 +27,9 @@ class ServidorTest {
 
     private ServerSocket serverSocket;
     private ConexaoJson conexao;
+    // Threads do servidor ainda atendendo: ao fechar a conexao, a thread invalida o token no banco (queda =
+    // logout). O teste espera essa gravacao terminar antes de o JUnit apagar a pasta temporaria do banco.
+    private final AtomicInteger threadsAtivas = new AtomicInteger();
 
     @BeforeEach
     void iniciar() throws Exception {
@@ -33,7 +37,17 @@ class ServidorTest {
         serverSocket = new ServerSocket(0);
         Thread servidor = new Thread(() -> {
             try {
-                Servidor.atender(serverSocket, banco);
+                Servidor.atender(serverSocket, banco, new MonitorServidor() {
+                    @Override
+                    public void conexaoAberta(TratadorCliente tratador) {
+                        threadsAtivas.incrementAndGet();
+                    }
+
+                    @Override
+                    public void conexaoEncerrada(TratadorCliente tratador, String motivo) {
+                        threadsAtivas.decrementAndGet();
+                    }
+                });
             } catch (IOException fechado) {
                 // Fim do teste
             }
@@ -44,9 +58,13 @@ class ServidorTest {
     }
 
     @AfterEach
-    void encerrar() throws IOException {
+    void encerrar() throws Exception {
         conexao.close();
         serverSocket.close();
+        long limite = System.currentTimeMillis() + 3000;
+        while (threadsAtivas.get() > 0 && System.currentTimeMillis() < limite) {
+            Thread.sleep(20);
+        }
     }
 
     @Test
