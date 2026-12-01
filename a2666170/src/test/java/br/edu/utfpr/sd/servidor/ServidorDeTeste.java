@@ -38,6 +38,11 @@ final class ServidorDeTeste implements Closeable {
         servidor.start();
     }
 
+    /** Porta em que o servidor de teste escuta. */
+    int porta() {
+        return serverSocket.getLocalPort();
+    }
+
     /** Nova conexao TCP, como um cliente a mais. */
     Cliente conectar() throws IOException {
         return new Cliente(new ConexaoJson(new Socket("127.0.0.1", serverSocket.getLocalPort()), "Teste"));

@@ -614,15 +614,21 @@ public class BancoDados {
     }
 
     /** update_reservation: grava os valores finais (novos ou atuais) de horario, assunto e participantes. */
-    public synchronized void atualizarReserva(long id, String startTime, String endTime, String topic,
-                                              int participants) throws SQLException {
-        try (PreparedStatement ps = conexao.prepareStatement(
-                "UPDATE reservas SET start_time = ?, end_time = ?, topic = ?, participants = ? WHERE id = ?")) {
-            ps.setString(1, startTime);
-            ps.setString(2, endTime);
-            ps.setString(3, topic);
-            ps.setInt(4, participants);
-            ps.setLong(5, id);
+    /**
+     * update_reservation (v2.10): grava sala, dia, horario, assunto e participantes resultantes. Trocar a sala ou o
+     * dia libera o horario antigo no mesmo UPDATE (regra 5.6).
+     */
+    public synchronized void atualizarReserva(long id, long salaId, String date, String startTime, String endTime,
+                                              String topic, int participants) throws SQLException {
+        try (PreparedStatement ps = conexao.prepareStatement("UPDATE reservas SET sala_id = ?, date = ?, "
+                + "start_time = ?, end_time = ?, topic = ?, participants = ? WHERE id = ?")) {
+            ps.setLong(1, salaId);
+            ps.setString(2, date);
+            ps.setString(3, startTime);
+            ps.setString(4, endTime);
+            ps.setString(5, topic);
+            ps.setInt(6, participants);
+            ps.setLong(7, id);
             ps.executeUpdate();
         }
     }

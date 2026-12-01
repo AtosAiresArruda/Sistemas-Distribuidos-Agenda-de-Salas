@@ -14,6 +14,10 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -50,6 +54,7 @@ import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.ColumnConstraints;
+import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -71,6 +76,8 @@ public class ClienteApp extends Application {
     private static final String NAO_ALTERAR = "(nao alterar)";
     // Primeiro item das listas de horario do filtro: nenhum horario escolhido, a chave nao e enviada
     private static final String SEM_FILTRO = "";
+    // Hora do servidor no protocolo (regra 9.1): America/Sao_Paulo
+    private static final ZoneId FUSO_SERVIDOR = ZoneId.of("America/Sao_Paulo");
     private static final String RESPOSTA_GRANDE =
             "Resposta do servidor excede " + ConexaoJson.TAMANHO_MAXIMO + " bytes e foi descartada.";
 
@@ -196,6 +203,8 @@ public class ClienteApp extends Application {
     private final ComboBox<String> resInicio = listaHorarios(Horarios.INICIOS);
     private final ComboBox<String> resFim = listaHorarios(Horarios.FINS);
     private final TableView<JsonObject> resTabelaAgenda = new TableView<>();
+    // A tabela de horarios mostra uma sala (read_room com room_id) ou todas (sem room_id, v2.11)
+    private boolean agendaDeTodas;
     private final Label resContagemAgenda = new Label("Escolha a sala e a data e clique em Ver horarios do dia.");
     private final Label resDisponivel = valorLido();
     private final TextField resTopico = new TextField();
@@ -218,6 +227,9 @@ public class ClienteApp extends Application {
     private final ComboBox<String> resNovoFim = listaHorarios(Horarios.FINS);
     private final TextField resNovoTopico = new TextField();
     private final TextField resNovosParticipantes = new TextField();
+    // v2.10: troca de sala e de dia no update_reservation; em branco = chave nao enviada (nao alterar)
+    private final TextField resNovaSala = new TextField();
+    private final TextField resNovaData = new TextField();
     private final Label retornoReservas = retorno();
 
     private final TextField campoJsonManual = new TextField();
@@ -593,6 +605,8 @@ public class ClienteApp extends Application {
                 "Inicio", resInicio,
                 "Fim", resFim);
         resTabelaAgenda.setPlaceholder(new Label("Sem agenda carregada."));
+        resTabelaAgenda.getColumns().add(colunaJson("room_id", 60));
+        resTabelaAgenda.getColumns().add(colunaJson("name", 110));
         resTabelaAgenda.getColumns().add(colunaJson("slot", 60));
         resTabelaAgenda.getColumns().add(colunaJson("start_time", 80));
         resTabelaAgenda.getColumns().add(colunaJson("end_time", 80));
@@ -600,9 +614,10 @@ public class ClienteApp extends Application {
         resTabelaAgenda.getColumns().add(colunaJson("user", 100));
         resTabelaAgenda.getColumns().add(colunaJson("reservation_id", 100));
         resTabelaAgenda.setPrefHeight(170);
-        // Clicar num horario preenche o inicio e o fim com a aula escolhida
+        // Clicar num horario preenche a sala, o inicio e o fim com a aula escolhida
         resTabelaAgenda.getSelectionModel().selectedItemProperty().addListener((obs, antes, item) -> {
             if (item != null && Horarios.INICIOS.contains(texto(item, "start_time"))) {
+                resSala.setText(texto(item, "room_id"));
                 resInicio.getSelectionModel().select(texto(item, "start_time"));
                 resFim.getSelectionModel().select(texto(item, "end_time"));
             }
@@ -612,14 +627,18 @@ public class ClienteApp extends Application {
         GridPane disponibilidade = new GridPane();
         disponibilidade.setHgap(12);
         disponibilidade.addRow(0, new Label("Disponivel no periodo:"), resDisponivel);
-        Label dicaDisponibilidade = new Label("\"Ver horarios do dia\" envia read_room com a data: cada aula em que a "
-                + "sala funciona nesse dia aparece como livre ou indisponivel (e quem reservou). Clique num horario para "
-                + "usa-lo como inicio e fim. \"Verificar periodo\" envia check_availability: e so informativo, nao "
-                + "reserva nada. Inicio e fim sao comeco e termino de aulas da UTFPR (13:00 a 14:40 = T1 e T2).");
+        Label dicaDisponibilidade = new Label("\"Ver horarios do dia\" envia read_room com a sala e a data: cada aula "
+                + "em que a sala funciona nesse dia aparece como livre ou indisponivel (e quem reservou). \"Ver o dia "
+                + "de todas as salas\" envia read_room so com a data e mostra a agenda de todas. Clique num horario "
+                + "para usar a sala, o inicio e o fim. \"Verificar periodo\" envia check_availability: e so "
+                + "informativo, nao reserva nada. Inicio e fim sao comeco e termino de aulas da UTFPR (13:00 a 14:40 "
+                + "= T1 e T2).");
         dicaDisponibilidade.getStyleClass().add("dica");
         dicaDisponibilidade.setWrapText(true);
-        HBox botoesDisponibilidade = new HBox(8,
+        // FlowPane: os tres botoes quebram linha em janelas estreitas em vez de ficarem cortados
+        FlowPane botoesDisponibilidade = new FlowPane(8, 8,
                 botao("Ver horarios do dia (read_room)", this::resVerAgenda),
+                botao("Ver o dia de todas as salas (read_room sem room_id)", this::resVerDiaTodas),
                 botao("Verificar periodo (check_availability)", this::checkAvailability));
         VBox cartaoDisponibilidade = cartao("Disponibilidade da sala",
                 "Sala, dia e horarios vagos.", escolha, dicaDisponibilidade, botoesDisponibilidade, disponibilidade,
@@ -679,14 +698,19 @@ public class ClienteApp extends Application {
         // 5. Atualizar reserva
         resNovoTopico.setPromptText("em branco = nao alterar");
         resNovosParticipantes.setPromptText("em branco = nao alterar");
+        resNovaSala.setPromptText("room_id; em branco = nao alterar");
+        resNovaData.setPromptText("AAAA-MM-DD; em branco = nao alterar");
         GridPane formAtualizar = formulario(
+                "Nova sala", resNovaSala,
+                "Novo dia", resNovaData,
                 "Novo inicio", resNovoInicio,
                 "Novo fim", resNovoFim,
                 "Novo topico", resNovoTopico,
                 "Participantes", resNovosParticipantes);
-        Label dicaAtualizar = new Label("Campos em branco vao como \"\" e nao sao alterados (pelo menos um precisa "
-                + "ser preenchido). A sala e o dia nao mudam: para trocar, cancele e faca outra reserva. So o dono "
-                + "altera a reserva.");
+        Label dicaAtualizar = new Label("Preencha so o que vai mudar (pelo menos um campo). Inicio, fim, topico e "
+                + "participantes em branco vao como \"\"; sala e dia em branco nao sao enviados. Trocar a sala ou o "
+                + "dia confere a sala nova (capacidade, funcionamento e horario livre) e libera o horario antigo. "
+                + "Para liberar a sala antes, encurte o fim da reserva. So o dono altera a reserva.");
         dicaAtualizar.getStyleClass().add("dica");
         dicaAtualizar.setWrapText(true);
         VBox cartaoAtualizar = cartao("Atualizar reserva", "Envia update_reservation para a reserva alvo.",
@@ -1028,6 +1052,11 @@ public class ClienteApp extends Application {
     }
 
     private void resVerAgenda(boolean recarga) {
+        // Recarga depois de reservar/alterar/cancelar: repete a ultima visao (uma sala ou todas)
+        if (recarga && agendaDeTodas) {
+            resVerDiaTodas(true);
+            return;
+        }
         String roomId = resSala.getText().trim();
         String date = resData.getText().trim();
         String[] problemas = {ValidacaoSala.roomId(roomId), ValidacaoSala.date(date)};
@@ -1039,24 +1068,98 @@ public class ClienteApp extends Application {
         req.addProperty("date", date);
         enviar(req, retornoReservas, recarga, resp -> {
             resTabelaAgenda.getItems().clear();
+            agendaDeTodas = false;
             if (!sucesso(resp)) {
                 resContagemAgenda.setText("Agenda nao carregada.");
                 return;
             }
-            List<JsonObject> agenda = objetos(resp, "agenda");
-            resTabelaAgenda.setItems(FXCollections.observableArrayList(agenda));
             if (!resp.has("agenda")) {
                 resContagemAgenda.setText("O servidor nao devolveu a agenda.");
                 return;
             }
+            List<JsonObject> agenda = agendaVisivel(resp, date);
+            resTabelaAgenda.setItems(FXCollections.observableArrayList(agenda));
             List<String> vagos = agenda.stream().filter(h -> "livre".equals(texto(h, "slot_status")))
                     .map(h -> texto(h, "slot") + " (" + texto(h, "start_time") + "-" + texto(h, "end_time") + ")")
                     .toList();
-            resContagemAgenda.setText("Sala " + texto(resp, "name") + " em " + date + ": " + agenda.size()
-                    + " horario(s) de funcionamento nesse dia" + ("inactive".equals(texto(resp, "room_status"))
-                    ? " (sala inactive: indisponivel)" : "") + ". Vagos: "
-                    + (vagos.isEmpty() ? "nenhum" : String.join(", ", vagos)) + ".");
+            resContagemAgenda.setText("Sala " + texto(resp, "name") + " em " + date + ": "
+                    + objetos(resp, "agenda").size() + " horario(s) de funcionamento nesse dia"
+                    + ("inactive".equals(texto(resp, "room_status")) ? " (sala inactive: indisponivel)" : "")
+                    + ". Vagos: " + (vagos.isEmpty() ? "nenhum" : String.join(", ", vagos)) + "."
+                    + avisoHoje(date));
         });
+    }
+
+    /**
+     * read_room sem room_id e com a data (regra 9.16, v2.11): o dia inteiro de todas as salas numa requisicao.
+     * Cada linha da tabela e um horario de uma sala; clicar escolhe a sala, o inicio e o fim.
+     */
+    private void resVerDiaTodas() {
+        resVerDiaTodas(false);
+    }
+
+    private void resVerDiaTodas(boolean recarga) {
+        String date = resData.getText().trim();
+        String problema = ValidacaoSala.date(date);
+        if (recarga ? problema != null : !dadosValidos(retornoReservas, problema)) {
+            return;
+        }
+        JsonObject req = requisicaoComToken("read_room");
+        req.addProperty("date", date);
+        enviar(req, retornoReservas, recarga, resp -> {
+            resTabelaAgenda.getItems().clear();
+            agendaDeTodas = true;
+            if (!sucesso(resp)) {
+                resContagemAgenda.setText("Agenda nao carregada.");
+                return;
+            }
+            if (!resp.has("rooms")) {
+                // Servidor ainda na v2.10 ou anterior: sem room_id ele responde 400 (ja mostrado acima)
+                resContagemAgenda.setText("O servidor nao devolveu a lista de salas (protocolo anterior a 2.11).");
+                return;
+            }
+            List<JsonObject> linhas = new ArrayList<>();
+            List<String> resumo = new ArrayList<>();
+            for (JsonObject sala : objetos(resp, "rooms")) {
+                List<JsonObject> agenda = agendaVisivel(sala, date);
+                linhas.addAll(agenda);
+                long vagos = agenda.stream().filter(h -> "livre".equals(texto(h, "slot_status"))).count();
+                resumo.add(texto(sala, "name") + " (" + texto(sala, "room_id") + "): "
+                        + (objetos(sala, "agenda").isEmpty() ? "nao funciona nesse dia" : vagos + " vago(s)"));
+            }
+            resTabelaAgenda.setItems(FXCollections.observableArrayList(linhas));
+            resContagemAgenda.setText("Todas as salas em " + date + " (count " + texto(resp, "count") + "). "
+                    + (resumo.isEmpty() ? "Nenhuma sala cadastrada." : String.join("; ", resumo) + ".")
+                    + avisoHoje(date));
+        });
+    }
+
+    /**
+     * Itens da agenda da sala prontos para a tabela, com room_id e nome da sala em cada linha. Regra 9.15: a
+     * agenda nao olha a hora, entao nos horarios de hoje o cliente esconde as aulas livres que ja comecaram
+     * (o create_reservation recusaria com 400).
+     */
+    private static List<JsonObject> agendaVisivel(JsonObject sala, String date) {
+        LocalDateTime agora = LocalDateTime.now(FUSO_SERVIDOR);
+        boolean hoje = date.equals(agora.toLocalDate().toString());
+        List<JsonObject> linhas = new ArrayList<>();
+        for (JsonObject horario : objetos(sala, "agenda")) {
+            String inicio = texto(horario, "start_time");
+            if (hoje && "livre".equals(texto(horario, "slot_status")) && Horarios.INICIOS.contains(inicio)
+                    && !LocalTime.parse(inicio).isAfter(agora.toLocalTime())) {
+                continue;
+            }
+            JsonObject linha = horario.deepCopy();
+            linha.addProperty("room_id", texto(sala, "room_id"));
+            linha.addProperty("name", texto(sala, "name"));
+            linhas.add(linha);
+        }
+        return linhas;
+    }
+
+    private static String avisoHoje(String date) {
+        return date.equals(LocalDate.now(FUSO_SERVIDOR).toString())
+                ? " Hoje: aulas que ja comecaram nao aparecem como vagas." : "";
     }
 
     private void checkAvailability() {
@@ -1093,7 +1196,7 @@ public class ClienteApp extends Application {
         String participants = resParticipantes.getText().trim();
         if (!dadosValidos(retornoReservas, ValidacaoSala.roomId(roomId), ValidacaoSala.date(date),
                 ValidacaoSala.periodo(inicio, fim), ValidacaoSala.topic(topic),
-                ValidacaoSala.participants(participants))) {
+                ValidacaoSala.participants(participants), inicioNoPassado(date, inicio))) {
             return;
         }
         JsonObject req = requisicaoComToken("create_reservation");
@@ -1115,8 +1218,32 @@ public class ClienteApp extends Application {
                 resDisponivel.setText("-");
                 resListReservations(true);
                 resVerAgenda(true);
+            } else {
+                recarregarAgendaSeConflito(resp);
             }
         });
+    }
+
+    /**
+     * Regra 9.3: reserva nao pode comecar no passado (hoje, so aulas que ainda nao comecaram). O servidor responderia
+     * so "Dados da reserva em formato invalido"; o aviso local diz exatamente o motivo. Data ou horario invalidos ja
+     * tem o seu proprio aviso, entao aqui nao reclama de novo.
+     */
+    private static String inicioNoPassado(String date, String inicio) {
+        if (ValidacaoSala.date(date) != null || !Horarios.INICIOS.contains(inicio)) {
+            return null;
+        }
+        boolean passou = !LocalDateTime.of(LocalDate.parse(date), LocalTime.parse(inicio))
+                .isAfter(LocalDateTime.now(FUSO_SERVIDOR));
+        return passou ? "Inicio no passado: a reserva precisa comecar depois de agora (hoje, so aulas que ainda nao "
+                + "comecaram)." : null;
+    }
+
+    /** 409 de horario: recarrega a agenda do dia para o usuario ver as alternativas livres. */
+    private void recarregarAgendaSeConflito(JsonObject resp) {
+        if ("409".equals(texto(resp, "status")) && token != null) {
+            resVerAgenda(true);
+        }
     }
 
     private void resListReservations() {
@@ -1176,18 +1303,25 @@ public class ClienteApp extends Application {
         String fim = valorOuVazio(resNovoFim);
         String topic = resNovoTopico.getText().trim();
         String participants = resNovosParticipantes.getText().trim();
+        String novaSala = resNovaSala.getText().trim();
+        String novaData = resNovaData.getText().trim();
         // Campo vazio significa "nao alterar", entao so os preenchidos sao conferidos (regra 2.11)
         if (!dadosValidos(retornoReservas,
-                inicio.isEmpty() && fim.isEmpty() && topic.isEmpty() && participants.isEmpty()
-                        ? "Preencha pelo menos um campo para atualizar." : null,
+                inicio.isEmpty() && fim.isEmpty() && topic.isEmpty() && participants.isEmpty() && novaSala.isEmpty()
+                        && novaData.isEmpty() ? "Preencha pelo menos um campo para atualizar." : null,
+                novaSala.isEmpty() ? null : ValidacaoSala.roomId(novaSala),
+                novaData.isEmpty() ? null : ValidacaoSala.date(novaData),
                 !inicio.isEmpty() && !fim.isEmpty() ? ValidacaoSala.periodo(inicio, fim) : null,
                 topic.isEmpty() ? null : ValidacaoSala.topic(topic),
                 participants.isEmpty() ? null : ValidacaoSala.participants(participants))) {
             return;
         }
-        // Regra 9.10: room_id e date nao sao enviados (a sala e o dia da reserva nao mudam)
+        // Regra 9.10 (v2.10): room_id e date sao opcionais; so vao quando preenchidos, assim o cliente continua
+        // funcionando com servidores ainda na v2.9.x, que recusam essas chaves
         JsonObject req = requisicaoComToken("update_reservation");
         req.addProperty("reservation_id", id);
+        adicionarSePreenchido(req, "room_id", novaSala);
+        adicionarSePreenchido(req, "date", novaData);
         req.addProperty("start_time", inicio);
         req.addProperty("end_time", fim);
         req.addProperty("topic", topic);
@@ -1198,8 +1332,13 @@ public class ClienteApp extends Application {
                 resNovoFim.getSelectionModel().select(SEM_FILTRO);
                 resNovoTopico.clear();
                 resNovosParticipantes.clear();
+                resNovaSala.clear();
+                resNovaData.clear();
                 limparLeituraReserva();
                 resListReservations(true);
+                resVerAgenda(true);
+            } else {
+                recarregarAgendaSeConflito(resp);
             }
             recarregarReservasSeNaoEncontrada(resp);
         });
@@ -1257,7 +1396,8 @@ public class ClienteApp extends Application {
         resTabelaMinhas.getItems().clear();
         resContagemMinhas.setText("Ainda nao listado.");
         for (TextField campo : new TextField[] {resFiltroData, resFiltroCapacidade, resSala, resData, resTopico,
-                resParticipantes, resMinhasData, resMinhasSala, resReservaId, resNovoTopico, resNovosParticipantes}) {
+                resParticipantes, resMinhasData, resMinhasSala, resReservaId, resNovoTopico, resNovosParticipantes,
+                resNovaSala, resNovaData}) {
             campo.clear();
         }
         for (ComboBox<String> lista : List.of(resFiltroInicio, resFiltroFim, resInicio, resFim, resNovoInicio,
@@ -1862,8 +2002,38 @@ public class ClienteApp extends Application {
         String status = texto(resp, "status");
         String texto = status + " - " + texto(resp, "message");
         System.out.println(">> " + texto);
-        mostrar(retorno, status.startsWith("2") ? "sucesso" : "erro", texto);
+        // Na aba Reservas, os erros ganham uma linha explicando a causa provavel e o que fazer
+        String dica = retorno == retornoReservas && !status.startsWith("2") ? DICAS_RESERVA.get(texto(resp, "message"))
+                : null;
+        mostrar(retorno, status.startsWith("2") ? "sucesso" : "erro", dica == null ? texto : texto + "\n" + dica);
     }
+
+    /**
+     * Codigos de status: 400 "mostra o erro", 403 "informa o motivo", 404 "informa e recarrega", 409 "mostra o
+     * conflito e oferece alternativa". As messages do protocolo sao curtas; a dica diz o que conferir.
+     */
+    private static final java.util.Map<String, String> DICAS_RESERVA = java.util.Map.ofEntries(
+            java.util.Map.entry("Dados da reserva em formato invalido", "Confira: participantes ate a capacidade da "
+                    + "sala; inicio e fim de aula, com o fim depois do inicio; a data e o inicio ainda nao passaram "
+                    + "(hoje, so aulas que ainda nao comecaram)."),
+            java.util.Map.entry("Dados em formato invalido", "Confira a sala, a data e o periodo informados."),
+            java.util.Map.entry("Filtros em formato invalido", "Confira os filtros (ou deixe-os em branco)."),
+            java.util.Map.entry("Nenhum dado para atualizar", "Preencha pelo menos um campo para alterar."),
+            java.util.Map.entry("Sala ja reservada no periodo solicitado", "Outra reserva ja ocupa parte desse "
+                    + "periodo. A agenda do dia foi recarregada em \"Disponibilidade da sala\": escolha um horario "
+                    + "livre ou outra sala."),
+            java.util.Map.entry("Horario fora do funcionamento da sala", "A sala nao funciona em todas as aulas desse "
+                    + "periodo nesse dia da semana. Veja os horarios da sala em \"Disponibilidade da sala\"."),
+            java.util.Map.entry("Sala indisponivel para reserva", "A sala esta inativa (manutencao ou limpeza). "
+                    + "Escolha outra sala."),
+            java.util.Map.entry("Reserva ja encerrada", "Reservas que ja terminaram nao podem ser alteradas nem "
+                    + "canceladas."),
+            java.util.Map.entry("Permissao insuficiente", "Voce so pode alterar ou cancelar as suas proprias "
+                    + "reservas, e so ler as suas."),
+            java.util.Map.entry("Reserva nao encontrada", "Ela pode ter sido cancelada. A lista \"Minhas reservas\" "
+                    + "foi recarregada."),
+            java.util.Map.entry("Sala nao encontrada", "Confira o room_id na lista de salas."),
+            java.util.Map.entry("Erro interno do servidor", "Falha no servidor; a sessao continua. Tente de novo."));
 
     private static void mostrar(Label retorno, String tipo, String texto) {
         retorno.getStyleClass().removeAll("sucesso", "erro", "info");
@@ -1982,6 +2152,10 @@ public class ClienteApp extends Application {
         Label l = new Label();
         l.getStyleClass().add("retorno");
         l.setMaxWidth(Double.MAX_VALUE);
+        // Dicas longas quebram linha em vez de serem cortadas com "...". Sem o minHeight, o VBox da aba encolhe o
+        // aviso ate uma linha (a area rolavel embaixo pede toda a altura) e o resto da mensagem some
+        l.setWrapText(true);
+        l.setMinHeight(Region.USE_PREF_SIZE);
         l.setVisible(false);
         l.setManaged(false);
         return l;

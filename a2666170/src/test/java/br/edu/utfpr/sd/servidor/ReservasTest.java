@@ -328,12 +328,15 @@ class ReservasTest {
     void updateReservationFormatoENadaParaAtualizar() throws Exception {
         String op = "update_reservation_response";
         joao.enviar(criar(tokenJoao, "1", SABADO, "07:30", "08:20", "Aula", "2"));
-        // Regra 9.10: room_id ou date presentes -> 400, mesmo com o resto valido
+        // Regra 9.10 (v2.10): room_id e date sao aceitos; fora do formato, null ou data inexistente -> 400
         assertResposta(joao.enviar("{\"op\":\"update_reservation\",\"token\":\"" + tokenJoao + "\",\"reservation_id\":"
-                + "\"1\",\"room_id\":\"1\",\"start_time\":\"\",\"end_time\":\"\",\"topic\":\"Novo\",\"participants\":\"\"}"),
+                + "\"1\",\"room_id\":\"x\",\"start_time\":\"\",\"end_time\":\"\",\"topic\":\"Novo\",\"participants\":\"\"}"),
                 op, "400", DADOS_RESERVA);
         assertResposta(joao.enviar("{\"op\":\"update_reservation\",\"token\":\"" + tokenJoao + "\",\"reservation_id\":"
-                + "\"1\",\"date\":\"" + SABADO + "\",\"start_time\":\"\",\"end_time\":\"\",\"topic\":\"Novo\","
+                + "\"1\",\"room_id\":null,\"start_time\":\"\",\"end_time\":\"\",\"topic\":\"Novo\",\"participants\":\"\"}"),
+                op, "400", DADOS_RESERVA);
+        assertResposta(joao.enviar("{\"op\":\"update_reservation\",\"token\":\"" + tokenJoao + "\",\"reservation_id\":"
+                + "\"1\",\"date\":\"2099-02-30\",\"start_time\":\"\",\"end_time\":\"\",\"topic\":\"Novo\","
                 + "\"participants\":\"\"}"), op, "400", DADOS_RESERVA);
         // Campo obrigatorio ausente ou null
         assertResposta(joao.enviar("{\"op\":\"update_reservation\",\"token\":\"" + tokenJoao + "\",\"reservation_id\":"

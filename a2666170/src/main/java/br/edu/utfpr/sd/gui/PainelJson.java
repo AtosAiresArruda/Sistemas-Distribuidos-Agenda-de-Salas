@@ -3,6 +3,7 @@ package br.edu.utfpr.sd.gui;
 import br.edu.utfpr.sd.comum.ConexaoJson.Direcao;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
 import javafx.collections.FXCollections;
 import javafx.collections.ListChangeListener;
@@ -143,10 +144,17 @@ public class PainelJson extends VBox {
         rolarParaFim();
     }
 
+    /**
+     * Mostra sempre a mensagem mais nova. O scrollTo vai para depois da mudanca na lista (runLater): chamado dentro
+     * do listener, antes de as celulas novas (com quebra de linha e alturas diferentes) serem medidas, ele as vezes
+     * parava no meio da lista e a ultima resposta ficava fora da tela.
+     */
     private void rolarParaFim() {
-        if (!linhas.isEmpty()) {
-            lista.scrollTo(linhas.size() - 1);
-        }
+        Platform.runLater(() -> {
+            if (!linhas.isEmpty()) {
+                lista.scrollTo(linhas.size() - 1);
+            }
+        });
     }
 
     private void copiarSelecionadas(boolean linhaCompleta) {

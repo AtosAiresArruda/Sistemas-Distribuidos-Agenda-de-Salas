@@ -52,6 +52,12 @@ Regras de consulta:
 
 - **Reservas (versão final, 2026-11-24).** No `update_reservation`, "fora do funcionamento" e "período ocupado" só são reavaliados quando `start_time` ou `end_time` vêm preenchidos (mudar só `topic`/`participants` mantém o horário, como a regra 9.5 faz com a sala inactive). `list_reservations` devolve reservas ativas e encerradas. O console (`Cliente.java`) continua só com o CRUD de usuário + JSON manual; a versão final usa a GUI.
 
+### Protocolo 2.10 e 2.11 (implementado e commitado na `dev` em 2026-12-01)
+- `update_reservation` aceita `room_id` e `date` opcionais (ausente ou `""` = não alterar): troca de sala/dia numa requisição, sala de destino validada (404 → 400 capacidade → 409 inactive → fora do funcionamento → ocupado), lock das duas salas em ordem crescente (`LocksSalas.comLocks`), conflito ignora a própria reserva. O cliente só envia as duas chaves quando preenchidas (servidores 2.9.x as recusam).
+- `read_room` sem `room_id` devolve `count` + `rooms` (com `agenda` por sala quando vem `date`); botão "Ver o dia de todas as salas" no cliente.
+- **Interpretação a confirmar (regra 9.3 no update):** início resultante no passado só dá 400 quando `start_time`, `date` ou `room_id` mudam; mudar só `topic`/`participants` ou encurtar o fim de uma reserva em andamento é 200. Fim resultante no passado é sempre 400.
+- Cliente esconde as aulas de hoje que já começaram nos horários vagos (regra 9.15) e barra localmente reserva com início no passado.
+
 ### Pontos que o protocolo não define (decididos com o usuário)
 - **A revisar:** nome de sala "único" com comparação exata ("Sala A" ≠ "sala a"), como está descrito no protocolo.
 
@@ -121,7 +127,7 @@ Status "livre ou indisponível" = `room_status` `active` / `inactive`.
 | — | — | h) | Lista de usuários logados sempre atualizada | painel "Usuarios logados" (`ServidorApp`) |
 | — | — | i) | Evita reserva duplicada simultânea | lock por sala (`LocksSalas`, regras 5.1/5.5) |
 
-Testes: `ReservasTest` (servidor, 11), `ClienteGuiTest.itensBaF_...` (cliente), `ServidorGuiTest` (item h).
+Testes: `ReservasTest` (servidor, 11), `Ep3Test` (servidor, 14: fluxo principal, 2.10/2.11, role falso, JSON inválido, queda de conexão, logins repetidos, reservas duplicadas, fronteiras), `ClienteGuiTest.itensBaF_...` (cliente), `ServidorGuiTest` (item h). Demonstração visual com capturas das duas janelas: `DemoEp3` (pasta de testes).
 
 ## GitHub
 1. Para tarefas envolvendo git, utilize apenas ações bash. 

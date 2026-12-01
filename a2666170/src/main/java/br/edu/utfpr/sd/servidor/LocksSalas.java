@@ -32,4 +32,17 @@ public final class LocksSalas {
             lock.unlock();
         }
     }
+
+    /**
+     * Regra 5.6 (v2.10): troca de sala no update_reservation pega o lock das duas salas, sempre em ordem crescente
+     * de room_id, para duas trocas em sentidos opostos nao travarem uma na outra. Mesma sala: um lock so.
+     */
+    public static <T> T comLocks(long salaA, long salaB, Trecho<T> trecho) throws Exception {
+        if (salaA == salaB) {
+            return comLock(salaA, trecho);
+        }
+        long primeira = Math.min(salaA, salaB);
+        long segunda = Math.max(salaA, salaB);
+        return comLock(primeira, () -> comLock(segunda, trecho));
+    }
 }
