@@ -55,7 +55,7 @@ Regras de consulta:
 ### Protocolo 2.10 e 2.11 (implementado e commitado na `dev` em 2026-12-01)
 - `update_reservation` aceita `room_id` e `date` opcionais (ausente ou `""` = não alterar): troca de sala/dia numa requisição, sala de destino validada (404 → 400 capacidade → 409 inactive → fora do funcionamento → ocupado), lock das duas salas em ordem crescente (`LocksSalas.comLocks`), conflito ignora a própria reserva. O cliente só envia as duas chaves quando preenchidas (servidores 2.9.x as recusam).
 - `read_room` sem `room_id` devolve `count` + `rooms` (com `agenda` por sala quando vem `date`); botão "Ver o dia de todas as salas" no cliente.
-- **Interpretação a confirmar (regra 9.3 no update):** início resultante no passado só dá 400 quando `start_time`, `date` ou `room_id` mudam; mudar só `topic`/`participants` ou encurtar o fim de uma reserva em andamento é 200. Fim resultante no passado é sempre 400.
+- **Regra 9.3 no update (decidido com o usuário em 2026-12-01, opção "A"):** as duas frases da 9.3 se contradizem para reserva em andamento (início resultante no passado → 400, mas encurtar é válido). Decisão: início resultante no passado só dá 400 quando `start_time`, `date` ou `room_id` mudam; mudar só `topic`/`participants`, encurtar ou estender o fim de uma reserva em andamento é 200. Fim resultante no passado é sempre 400. Rejeitadas: "B" (liberar a troca de sala, contraria 9.3 e 9.10) e "C" (literal: tudo 400 exceto encurtar).
 - Cliente esconde as aulas de hoje que já começaram nos horários vagos (regra 9.15) e barra localmente reserva com início no passado.
 
 ### Pontos que o protocolo não define (decididos com o usuário)
